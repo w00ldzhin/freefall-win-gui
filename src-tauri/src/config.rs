@@ -10,14 +10,28 @@ use std::sync::Mutex;
 /// The providers the Settings UI offers. brain.rs maps them onto the
 /// brain's `--provider` specs (`openai:gpt-5.2`, `fake:demo`, ...); the
 /// macOS-style names (Demo, OpenAI, ...) still resolve through the same
-/// lowercasing fallback.
-pub const PROVIDERS: [&str; 6] = ["openai", "gemini", "deepseek", "openrouter", "ollama", "fake"];
+/// lowercasing fallback. `custom` is an OpenAI-compatible server at an
+/// arbitrary base_url (the upstream `openai-compatible` vendor).
+pub const PROVIDERS: [&str; 7] = [
+    "openai",
+    "gemini",
+    "deepseek",
+    "openrouter",
+    "ollama",
+    "fake",
+    "custom",
+];
 
 /// The provider name in its canonical (lowercase) form: the Settings UI
 /// offers the canonical names; the old macOS-style ones (Demo, OpenAI, ...)
-/// resolve to the same provider.
+/// resolve to the same provider. `openai-compatible` (the upstream vendor
+/// name) is the same provider as `custom`.
 pub fn canonical_provider(provider: &str) -> String {
-    provider.trim().to_ascii_lowercase()
+    let name = provider.trim().to_ascii_lowercase();
+    if name == "openai-compatible" {
+        return "custom".to_string();
+    }
+    name
 }
 
 /// The environment variable carrying a provider's API key. None: the
@@ -140,6 +154,12 @@ pub struct ProviderConfig {
     /// (secrets.json), with the environment as the fallback. Kept for
     /// configs written by earlier builds.
     pub key_env: Option<String>,
+    /// Base URL of a custom OpenAI-compatible server (provider "custom"):
+    /// e.g. "http://127.0.0.1:8080/v1" (llama.cpp),
+    /// "https://integrate.api.nvidia.com/v1" (NVIDIA NIM). Empty: not set.
+    /// The brain's openai vendor is pointed at it through the child's
+    /// OPENAI_BASE_URL / FREEFALL_OPENAI_BASE_URL (brain.rs).
+    pub base_url: String,
 }
 
 impl Default for ProviderConfig {
@@ -150,6 +170,7 @@ impl Default for ProviderConfig {
             name: "Demo".to_string(),
             model: "demo".to_string(),
             key_env: None,
+            base_url: String::new(),
         }
     }
 }
@@ -290,8 +311,17 @@ impl KeyStore {
 
     /// The key state a doctor report shows (as in DiagnosticReport.swift):
     /// saved | missing | not-needed. Local providers and the demo need no
-    /// key at all.
+    /// key at all. The custom provider's key is optional: a local
+    /// OpenAI-compatible server often runs without one (the brain falls back
+    /// to a placeholder), so "no key" is not-needed, never missing.
     pub fn state(&self, provider: &str) -> &'static str {
+        if canonical_provider(provider) == "custom" {
+            return if self.get(provider).is_some() {
+                "saved"
+            } else {
+                "not-needed"
+            };
+        }
         if key_env_for(provider).is_none() {
             return "not-needed";
         }
@@ -432,6 +462,66 @@ mod tests {
         let store = KeyStore::load(path.clone());
         assert!(store.set("openai", "  ").is_err(), "a blank key is not a key");
         assert_eq!(store.get("openai"), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // ── custom provider (OpenAI-compatible) ─────────────────────────────────
+
+    #[test]
+    fn custom_is_a_listed_provider() {
+        assert!(
+            PROVIDERS.contains(&"custom"),
+            "the Settings UI offers custom: {PROVIDERS:?}"
+        );
+    }
+
+    #[test]
+    fn openai_compatible_canonicalizes_to_custom() {
+        // The upstream vendor name and the Settings UI name are one provider.
+        assert_eq!(canonical_provider("openai-compatible"), "custom");
+        assert_eq!(canonical_provider("custom"), "custom");
+        assert_eq!(canonical_provider("Custom"), "custom");
+        assert_eq!(canonical_provider("OpenAI-Compatible"), "custom");
+        // Other providers are untouched.
+        assert_eq!(canonical_provider("openai"), "openai");
+        assert_eq!(canonical_provider("ollama"), "ollama");
+    }
+
+    #[test]
+    fn base_url_round_trips_through_toml() {
+        let path = temp_path("base-url");
+        let _ = std::fs::remove_file(&path);
+        let mut config = Config::default();
+        config.provider.name = "custom".to_string();
+        config.provider.model = "llama-3.2".to_string();
+        config.provider.base_url = "http://127.0.0.1:8080/v1".to_string();
+        config.save(&path).unwrap();
+        let back = Config::load(&path).unwrap();
+        assert_eq!(back.provider.name, "custom");
+        assert_eq!(back.provider.model, "llama-3.2");
+        assert_eq!(back.provider.base_url, "http://127.0.0.1:8080/v1");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_missing_base_url_defaults_to_empty() {
+        // An old config.toml (no base_url) still loads: the field is empty.
+        let text = "[provider]\nname = \"custom\"\nmodel = \"llama-3.2\"\n";
+        let config: Config = toml::from_str(text).unwrap();
+        assert_eq!(config.provider.base_url, "");
+        assert_eq!(config.provider.name, "custom");
+    }
+
+    #[test]
+    fn custom_key_is_optional_in_the_keystore() {
+        let path = temp_path("custom-key-state");
+        let _ = std::fs::remove_file(&path);
+        let store = KeyStore::load(path.clone());
+        // No key: a local OpenAI-compatible server often runs without one.
+        assert_eq!(store.state("custom"), "not-needed");
+        store.set("custom", "sk-custom").unwrap();
+        assert_eq!(store.get("custom").as_deref(), Some("sk-custom"));
+        assert_eq!(store.state("custom"), "saved");
         let _ = std::fs::remove_file(&path);
     }
 }

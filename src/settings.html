@@ -37,11 +37,38 @@
             <option value="deepseek">DeepSeek</option>
             <option value="openrouter">OpenRouter</option>
             <option value="ollama">Ollama (локально, без ключа)</option>
+            <option value="custom">OpenAI-compatible (Custom URL)</option>
           </select>
         </div>
         <div class="field-row">
           <label for="set-model">Модель</label>
           <input id="set-model" type="text" placeholder="например gpt-5.2" autocomplete="off" spellcheck="false" />
+        </div>
+
+        <!-- Base URL: только для custom (OpenAI-compatible сервер). -->
+        <div id="base-url-block" hidden>
+          <div class="field-row">
+            <label for="set-base-url">Base URL</label>
+            <input
+              id="set-base-url"
+              type="text"
+              placeholder="https://integrate.api.nvidia.com/v1 или http://127.0.0.1:8080/v1"
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </div>
+          <div class="field-row">
+            <label>Пресеты</label>
+            <div class="preset-row">
+              <button class="btn btn-ghost preset-btn" data-url="https://integrate.api.nvidia.com/v1" title="NVIDIA NIM">NVIDIA NIM</button>
+              <button class="btn btn-ghost preset-btn" data-url="http://127.0.0.1:8080/v1" title="llama.cpp server">llama.cpp</button>
+              <button class="btn btn-ghost preset-btn" data-url="http://127.0.0.1:1234/v1" title="LM Studio">LM Studio</button>
+            </div>
+          </div>
+          <p class="hint">
+            Любой OpenAI-совместимый сервер (/v1/chat/completions). Ключ — опционально:
+            локальный сервер работает и без него.
+          </p>
         </div>
 
         <div id="key-block">
@@ -126,11 +153,22 @@
                 <option value="deepseek">DeepSeek</option>
                 <option value="openrouter">OpenRouter</option>
                 <option value="ollama">Ollama (локально, без ключа)</option>
+                <option value="custom">OpenAI-compatible (Custom URL)</option>
               </select>
             </div>
             <div class="field-row">
               <label for="ob-model">Модель</label>
               <input id="ob-model" type="text" placeholder="например gpt-5.2" autocomplete="off" spellcheck="false" />
+            </div>
+            <div class="field-row" id="ob-base-url-block" hidden>
+              <label for="ob-base-url">Base URL</label>
+              <input
+                id="ob-base-url"
+                type="text"
+                placeholder="https://integrate.api.nvidia.com/v1 или http://127.0.0.1:8080/v1"
+                autocomplete="off"
+                spellcheck="false"
+              />
             </div>
             <div class="field-row" id="ob-key-block">
               <label for="ob-api-key">API-ключ (необязательно на этом шаге)</label>

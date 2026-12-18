@@ -90,6 +90,21 @@
 }
 .key-row input { flex: 1; min-width: 0; }
 
+/* Ряд пресетов base_url (NVIDIA NIM / llama.cpp / LM Studio). */
+.preset-row {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.preset-btn { font-size: 12px; padding: 5px 12px; }
+
+/* Блок base_url виден только для custom; hidden перебивается ниже. */
+#base-url-block[hidden],
+#ob-base-url-block[hidden] { display: none; }
+
 .hint {
   font-size: 12px;
   color: var(--fg-muted);

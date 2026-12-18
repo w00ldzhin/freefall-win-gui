@@ -705,6 +705,7 @@ pub struct ConfigPatch {
 pub struct ProviderPatch {
     pub name: Option<String>,
     pub model: Option<String>,
+    pub base_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -737,6 +738,9 @@ pub fn apply_patch(base: &Config, patch: &ConfigPatch) -> Config {
         }
         if let Some(model) = &provider.model {
             config.provider.model = model.trim().to_string();
+        }
+        if let Some(base_url) = &provider.base_url {
+            config.provider.base_url = base_url.trim().to_string();
         }
     }
     if let Some(shortcuts) = &patch.shortcuts {
@@ -828,6 +832,13 @@ pub struct DoctorFacts {
     /// (name, "up (N models)" | "answered (no models)" | "down") for the
     /// local OpenAI-compatible servers (cli.py::_local_servers).
     pub local_servers: Vec<(String, String)>,
+    /// The provider's base_url (custom OpenAI-compatible server).
+    pub base_url: String,
+    /// The custom server probe (GET <base_url>/models), collected by
+    /// run_doctor: Some(Ok(model_count)) when it answered, Some(Err(why))
+    /// when it did not, None when the provider is not custom (or the URL is
+    /// too broken to probe — build_doctor_checks flags that itself).
+    pub custom_server: Option<Result<usize, String>>,
 }
 
 /// One healthy check.
@@ -838,6 +849,61 @@ fn ok_check(id: &str, title: &str, detail: String) -> DoctorCheck {
         status: "ok".to_string(),
         detail,
         fix: None,
+    }
+}
+
+/// A usable http(s) URL (the custom provider's base_url).
+fn is_http_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// The custom OpenAI-compatible provider check: the base_url must be set and
+/// well-formed, and the server (GET <base_url>/models, probed by run_doctor)
+/// must answer. The key is optional — a local server runs without one.
+fn custom_provider_check(facts: &DoctorFacts) -> (String, String, Option<String>) {
+    let base_url = facts.base_url.trim();
+    if base_url.is_empty() {
+        return (
+            "error".to_string(),
+            "Base URL не задан — custom-провайдер не знает, к какому серверу обращаться".to_string(),
+            Some(
+                "Укажите base_url OpenAI-совместимого сервера в Настройках (например \
+                 http://127.0.0.1:8080/v1 для llama.cpp)."
+                    .into(),
+            ),
+        );
+    }
+    if !is_http_url(base_url) {
+        return (
+            "error".to_string(),
+            format!("Base URL некорректен: {base_url}"),
+            Some(
+                "Ожидается http:// или https:// URL (например \
+                 https://integrate.api.nvidia.com/v1)."
+                    .into(),
+            ),
+        );
+    }
+    match &facts.custom_server {
+        Some(Ok(models)) => (
+            "ok".to_string(),
+            format!("Сервер {base_url} отвечает ({models} моделей)"),
+            None,
+        ),
+        Some(Err(why)) => (
+            "error".to_string(),
+            format!("Сервер {base_url} не отвечает: {why}"),
+            Some(
+                "Проверьте, что сервер запущен и адрес верный; при необходимости укажите \
+                 API-ключ в Настройках."
+                    .into(),
+            ),
+        ),
+        None => (
+            "warn".to_string(),
+            format!("Сервер {base_url} не проверен"),
+            Some("Запустите «Диагностика → Запустить проверку», чтобы проверить сервер.".into()),
+        ),
     }
 }
 
@@ -898,7 +964,8 @@ pub fn build_doctor_checks(facts: &DoctorFacts) -> Vec<DoctorCheck> {
         }),
     }
 
-    // 4. Provider: the key for a cloud provider, the server for a local one.
+    // 4. Provider: the key for a cloud provider, the server for a local one,
+    // the base URL + a live probe for a custom OpenAI-compatible server.
     let provider = config::canonical_provider(&facts.provider);
     let (status, detail, fix) = if provider == "ollama" {
         match facts
@@ -921,6 +988,8 @@ pub fn build_doctor_checks(facts: &DoctorFacts) -> Vec<DoctorCheck> {
                 ),
             ),
         }
+    } else if provider == "custom" {
+        custom_provider_check(facts)
     } else {
         match facts.key_state.as_str() {
             "not-needed" => (
@@ -1067,6 +1136,43 @@ pub async fn run_doctor(state: State<'_, Arc<AppState>>) -> Result<DoctorReport,
         local_servers.push((name.to_string(), status));
     }
 
+    // The custom OpenAI-compatible server: GET <base_url>/models (Bearer when
+    // a key is stored). An empty or malformed URL is left to build_doctor_checks
+    // to flag — probing it would only produce a confusing error.
+    let base_url = config.provider.base_url.trim().to_string();
+    let custom_server = if config::canonical_provider(&config.provider.name) == "custom"
+        && is_http_url(&base_url)
+    {
+        let mut request = client.get(format!("{}/models", base_url.trim_end_matches('/')));
+        if let Some(key) = state.keys.get("custom") {
+            request = request.bearer_auth(key);
+        }
+        Some(
+            match request.send().await {
+                Ok(response) if response.status().is_success() => {
+                    // OpenAI returns {"data": [...]}; some servers {"models": [...]}.
+                    let count = response
+                        .json::<serde_json::Value>()
+                        .await
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("data")
+                                .and_then(|d| d.as_array())
+                                .or_else(|| value.get("models").and_then(|m| m.as_array()))
+                                .map(|array| array.len())
+                        })
+                        .unwrap_or(0);
+                    Ok(count)
+                }
+                Ok(response) => Err(format!("HTTP {}", response.status())),
+                Err(e) => Err(e.to_string()),
+            },
+        )
+    } else {
+        None
+    };
+
     let checks = build_doctor_checks(&DoctorFacts {
         provider: config.provider.name.clone(),
         model: config.provider.model.clone(),
@@ -1077,6 +1183,8 @@ pub async fn run_doctor(state: State<'_, Arc<AppState>>) -> Result<DoctorReport,
         capture,
         key_state,
         local_servers,
+        base_url,
+        custom_server,
     });
 
     Ok(DoctorReport {
@@ -1106,7 +1214,9 @@ pub fn first_run() -> bool {
 /// reaches the logs — only the provider name does.
 #[tauri::command]
 pub fn set_api_key(state: State<'_, Arc<AppState>>, provider: String, key: String) -> Result<(), String> {
-    let provider = provider.trim().to_string();
+    // Canonicalized so the upstream alias "openai-compatible" stores under
+    // "custom" like the Settings UI does.
+    let provider = config::canonical_provider(provider.trim());
     if !config::PROVIDERS.contains(&provider.as_str()) {
         return Err(format!("unknown provider {provider}"));
     }
@@ -1242,6 +1352,8 @@ mod tests {
             capture: Ok("1920x1080".into()),
             key_state: "not-needed".into(),
             local_servers: Vec::new(),
+            base_url: String::new(),
+            custom_server: None,
         }
     }
 
@@ -1369,5 +1481,83 @@ mod tests {
         assert!(value["checks"][0].get("fix").is_none(), "fix is omitted when None");
         assert_eq!(value["provider"], "fake");
         assert_eq!(value["brain_url"], "ws://127.0.0.1:8765/v1/session");
+    }
+
+    // ── custom provider (OpenAI-compatible) ─────────────────────────────────
+
+    #[test]
+    fn patch_sets_provider_base_url() {
+        let base = Config::default();
+        let patch: ConfigPatch = serde_json::from_value(serde_json::json!({
+            "provider": {
+                "name": "custom",
+                "model": "llama-3.2",
+                "base_url": "http://127.0.0.1:8080/v1",
+            }
+        }))
+        .unwrap();
+        let config = apply_patch(&base, &patch);
+        assert_eq!(config.provider.name, "custom");
+        assert_eq!(config.provider.model, "llama-3.2");
+        assert_eq!(config.provider.base_url, "http://127.0.0.1:8080/v1");
+    }
+
+    #[test]
+    fn custom_doctor_requires_a_base_url() {
+        let mut facts = ok_facts();
+        facts.provider = "custom".into();
+        facts.model = "llama-3.2".into();
+        facts.base_url = "".into();
+        facts.custom_server = None;
+        let checks = build_doctor_checks(&facts);
+        let provider = check(&checks, "provider");
+        assert_eq!(provider.status, "error", "no base_url: {}", provider.detail);
+        assert!(provider.fix.is_some());
+    }
+
+    #[test]
+    fn custom_doctor_rejects_a_malformed_base_url() {
+        let mut facts = ok_facts();
+        facts.provider = "custom".into();
+        facts.base_url = "not-a-url".into();
+        facts.custom_server = None;
+        let checks = build_doctor_checks(&facts);
+        assert_eq!(check(&checks, "provider").status, "error");
+    }
+
+    #[test]
+    fn custom_doctor_ok_when_the_server_answers() {
+        let mut facts = ok_facts();
+        facts.provider = "custom".into();
+        facts.base_url = "http://127.0.0.1:8080/v1".into();
+        facts.custom_server = Some(Ok(3));
+        let checks = build_doctor_checks(&facts);
+        let provider = check(&checks, "provider");
+        assert_eq!(provider.status, "ok", "{}", provider.detail);
+        assert!(provider.detail.contains("3"), "{}", provider.detail);
+    }
+
+    #[test]
+    fn custom_doctor_error_when_the_server_is_down() {
+        let mut facts = ok_facts();
+        facts.provider = "custom".into();
+        facts.base_url = "http://127.0.0.1:8080/v1".into();
+        facts.custom_server = Some(Err("connection refused".into()));
+        let checks = build_doctor_checks(&facts);
+        let provider = check(&checks, "provider");
+        assert_eq!(provider.status, "error");
+        assert!(provider.fix.is_some());
+    }
+
+    #[test]
+    fn the_openai_compatible_alias_is_a_custom_provider() {
+        // A config written with the upstream vendor name still gets the
+        // custom doctor treatment.
+        let mut facts = ok_facts();
+        facts.provider = "openai-compatible".into();
+        facts.base_url = "".into();
+        facts.custom_server = None;
+        let checks = build_doctor_checks(&facts);
+        assert_eq!(check(&checks, "provider").status, "error");
     }
 }

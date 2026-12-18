@@ -368,6 +368,42 @@ pub fn collect_provider_keys(
         .unwrap_or_default()
 }
 
+/// The environment a custom OpenAI-compatible server needs: the base URL
+/// (OPENAI_BASE_URL, mirrored to FREEFALL_OPENAI_BASE_URL — the variable the
+/// upstream brain actually reads for the `openai` vendor, config.py
+/// `base_url_unchecked`) and the API key (OPENAI_API_KEY, or a placeholder
+/// for a keyless local server). Values never reach the logs.
+///
+/// The path triggers on the custom provider or any explicit base URL. A
+/// keyless custom server gets `sk-no-key-required`: the brain's openai
+/// provider needs a non-empty key (openai_responses.py refuses without one),
+/// and a local server ignores the bearer. A named provider (openai, ...)
+/// keeps its own key through collect_provider_keys — no placeholder here.
+pub fn custom_provider_env(config: &Config, keystore: &KeyStore) -> Vec<(String, String)> {
+    let is_custom = crate::config::canonical_provider(&config.provider.name) == "custom";
+    let base_url = config.provider.base_url.trim();
+    if !is_custom && base_url.is_empty() {
+        return Vec::new();
+    }
+    let mut env = Vec::new();
+    if !base_url.is_empty() {
+        env.push(("OPENAI_BASE_URL".to_string(), base_url.to_string()));
+        env.push((
+            "FREEFALL_OPENAI_BASE_URL".to_string(),
+            base_url.to_string(),
+        ));
+    }
+    if is_custom {
+        let key = keystore
+            .get("custom")
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| "sk-no-key-required".to_string());
+        env.push(("OPENAI_API_KEY".to_string(), key));
+    }
+    env
+}
+
 /// The brain's Python: the configured path, a dev-tree candidate near the
 /// executable (an `upstream-freefall` checkout with a venv), or None — the
 /// spawn then falls back to `python` from PATH.
@@ -451,6 +487,11 @@ fn provider_spec(config: &Config) -> String {
         "Local" => "ollama".into(),
         "ChatGPT" => "chatgpt".into(),
         "Demo" => "fake".into(),
+        // A custom OpenAI-compatible server rides the brain's `openai`
+        // vendor: --provider openai:<model>, with the base URL and the key
+        // in the child's environment (custom_provider_env). The upstream
+        // vendor alias "openai-compatible" resolves the same.
+        "custom" | "openai-compatible" => "openai".into(),
         // An unknown name: treat it as the vendor itself (lowercased).
         other => other.to_ascii_lowercase(),
     };
@@ -458,10 +499,13 @@ fn provider_spec(config: &Config) -> String {
 }
 
 /// Provider keys for the child's environment: the stored key first, the
-/// process environment as the fallback. Only the brain this client starts
-/// ever gets them; logs see variable names, never values.
+/// process environment as the fallback. A custom OpenAI-compatible server
+/// adds its base URL and key (custom_provider_env). Only the brain this
+/// client starts ever gets them; logs see variable names, never values.
 fn provider_keys(config: &Config, keystore: &KeyStore) -> Vec<(String, String)> {
-    collect_provider_keys(&config.provider.name, keystore, |var| std::env::var(var).ok())
+    let mut env = collect_provider_keys(&config.provider.name, keystore, |var| std::env::var(var).ok());
+    env.extend(custom_provider_env(config, keystore));
+    env
 }
 
 /// A fresh owner token: 32 random bytes, hex (64 chars). The brain reads
@@ -705,5 +749,84 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         assert!(find_python_near(&root).is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ── custom provider (OpenAI-compatible) ─────────────────────────────────
+
+    fn custom_config(name: &str, base_url: &str) -> Config {
+        let mut config = Config::default();
+        config.provider.name = name.to_string();
+        config.provider.model = "llama-3.2".to_string();
+        config.provider.base_url = base_url.to_string();
+        config
+    }
+
+    #[test]
+    fn custom_provider_maps_to_the_openai_spec() {
+        // The custom server rides the brain's `openai` vendor: --provider
+        // openai:<model> (VENDORS["openai"] in upstream providers/__init__.py).
+        assert_eq!(provider_spec(&custom_config("custom", "")), "openai:llama-3.2");
+        // The upstream vendor alias resolves the same.
+        assert_eq!(
+            provider_spec(&custom_config("openai-compatible", "")),
+            "openai:llama-3.2"
+        );
+    }
+
+    #[test]
+    fn custom_provider_env_uses_the_stored_key() {
+        let dir = sprint4_dir("custom-key");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = KeyStore::load(dir.join("keys.json"));
+        store.set("custom", "sk-real-key").unwrap();
+        let config = custom_config("custom", "https://integrate.api.nvidia.com/v1");
+        let env = custom_provider_env(&config, &store);
+        assert!(
+            env.contains(&("OPENAI_BASE_URL".to_string(), "https://integrate.api.nvidia.com/v1".to_string())),
+            "{env:?}"
+        );
+        assert!(
+            env.contains(&("OPENAI_API_KEY".to_string(), "sk-real-key".to_string())),
+            "{env:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_provider_env_falls_back_to_the_placeholder_without_a_key() {
+        let dir = sprint4_dir("custom-nokey");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = KeyStore::load(dir.join("keys.json"));
+        // No stored key: a keyless local server still needs a non-empty key
+        // so the brain's openai provider does not refuse to start.
+        let config = custom_config("custom", "http://127.0.0.1:8080/v1");
+        let env = custom_provider_env(&config, &store);
+        assert!(
+            env.contains(&("OPENAI_API_KEY".to_string(), "sk-no-key-required".to_string())),
+            "{env:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_provider_env_reaches_the_child_environment() {
+        // The exact path the brain spawn uses: apply_child_env into a real
+        // process, then read back what the child actually got.
+        let dir = sprint4_dir("custom-env");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = KeyStore::load(dir.join("keys.json"));
+        let config = custom_config("custom", "http://127.0.0.1:8080/v1");
+        let env = custom_provider_env(&config, &store);
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/c", "set"]);
+        apply_child_env(&mut cmd, "tok", &env);
+        let out = cmd.output().expect("cmd.exe runs");
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(text.contains("OPENAI_BASE_URL=http://127.0.0.1:8080/v1"), "{text}");
+        assert!(text.contains("OPENAI_API_KEY=sk-no-key-required"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

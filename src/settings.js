@@ -13,6 +13,19 @@ const $ = (id) => document.getElementById(id);
 // Провайдеры, которым нужен API-ключ (ollama — локальный сервер, fake — демо).
 const KEY_PROVIDERS = new Set(["openai", "gemini", "deepseek", "openrouter"]);
 
+// Провайдеры, у которых ключ опционален (custom — локальный сервер работает и без ключа).
+const OPTIONAL_KEY_PROVIDERS = new Set(["custom"]);
+
+// Показывать ли блок API-ключа (нужен или опционален).
+function showKeyBlock(provider) {
+  return KEY_PROVIDERS.has(provider) || OPTIONAL_KEY_PROVIDERS.has(provider);
+}
+
+// Провайдер с настраиваемым base_url (OpenAI-compatible).
+function isCustomProvider(provider) {
+  return provider === "custom";
+}
+
 // Подсказки модели по умолчанию для каждого провайдера.
 const MODEL_PLACEHOLDERS = {
   openai: "например gpt-5.2",
@@ -21,6 +34,7 @@ const MODEL_PLACEHOLDERS = {
   openrouter: "например openai/gpt-5.2",
   ollama: "имя модели ollama, например llama3.2",
   fake: "demo",
+  custom: "имя модели сервера, например llama-3.2",
 };
 
 let config = null; // текущий config (get_config)
@@ -55,14 +69,13 @@ function bindTabs() {
 }
 
 // ── вкладка «Настройки» ────────────────────────────────────
-function needsKey(provider) {
-  return KEY_PROVIDERS.has(provider);
-}
-
 function applyKeyVisibility() {
   const provider = $("set-provider")?.value || "fake";
   const block = $("key-block");
-  if (block) block.style.display = needsKey(provider) ? "" : "none";
+  if (block) block.style.display = showKeyBlock(provider) ? "" : "none";
+  // Base URL — только для custom (OpenAI-compatible сервер).
+  const urlBlock = $("base-url-block");
+  if (urlBlock) urlBlock.hidden = !isCustomProvider(provider);
   const model = $("set-model");
   if (model) model.placeholder = MODEL_PLACEHOLDERS[provider] || "";
 }
@@ -71,18 +84,19 @@ async function refreshKeyState() {
   const provider = $("set-provider")?.value || "fake";
   const el = $("key-state");
   if (!el) return;
-  if (!tauri || !needsKey(provider)) {
-    el.textContent = needsKey(provider) ? "" : "Ключ не нужен.";
+  if (!tauri || !showKeyBlock(provider)) {
+    el.textContent = "";
     return;
   }
   try {
     const state = await tauri.core.invoke("api_key_state", { provider });
-    el.textContent =
-      state === "saved"
-        ? "Ключ сохранён локально."
-        : state === "missing"
-          ? "Ключ не задан — провайдер не заработает."
-          : state;
+    if (state === "saved") el.textContent = "Ключ сохранён локально.";
+    else if (state === "missing") el.textContent = "Ключ не задан — провайдер не заработает.";
+    else if (state === "not-needed")
+      el.textContent = isCustomProvider(provider)
+        ? "Ключ не задан — необязательно для локального сервера."
+        : "Ключ не нужен.";
+    else el.textContent = state;
   } catch (err) {
     console.warn("api_key_state:", err);
   }
@@ -100,6 +114,7 @@ async function loadSettings() {
   const provider = config.provider?.name || "fake";
   $("set-provider").value = provider;
   $("set-model").value = config.provider?.model || "";
+  $("set-base-url").value = config.provider?.base_url || "";
   $("set-python").value = config.brain?.python || "";
   $("set-auto-start").checked = Boolean(config.brain?.auto_start);
   $("set-cmd-shortcut").value = config.shortcuts?.command_box || "";
@@ -183,6 +198,7 @@ async function saveSettings() {
     provider: {
       name: $("set-provider").value,
       model: $("set-model").value.trim(),
+      base_url: $("set-base-url")?.value.trim() || "",
     },
     brain: {
       python: $("set-python").value.trim() || null,
@@ -223,6 +239,13 @@ function bindSettingsTab() {
   $("find-python")?.addEventListener("click", findPython);
   $("reset-consent")?.addEventListener("click", resetConsent);
   $("save-settings")?.addEventListener("click", saveSettings);
+  // Пресеты base_url: клик подставляет URL в поле.
+  document.querySelectorAll(".preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const input = $("set-base-url");
+      if (input) input.value = btn.dataset.url || "";
+    });
+  });
 }
 
 // ── онбординг (спека 4.4: три шага) ────────────────────────
@@ -246,24 +269,39 @@ function startWizard() {
   if (config) {
     $("ob-provider").value = config.provider?.name || "fake";
     $("ob-model").value = config.provider?.model || "";
-    $("ob-model").placeholder = MODEL_PLACEHOLDERS[$("ob-provider").value] || "";
+    $("ob-base-url").value = config.provider?.base_url || "";
     const chip = $("ob-shortcut-chip");
     if (chip) chip.textContent = config.shortcuts?.command_box || "Ctrl+Shift+Space";
   }
+  applyWizardProviderVisibility();
   showWizardStep(wizardStep === 3 ? 1 : wizardStep);
+}
+
+// Видимость полей онбординга под выбранного провайдера: placeholder модели,
+// блок ключа (нужен/опционален) и блок base_url (только custom).
+function applyWizardProviderVisibility() {
+  const provider = $("ob-provider")?.value || "fake";
+  const model = $("ob-model");
+  if (model) model.placeholder = MODEL_PLACEHOLDERS[provider] || "";
+  const keyBlock = $("ob-key-block");
+  if (keyBlock) keyBlock.style.display = showKeyBlock(provider) ? "" : "none";
+  const urlBlock = $("ob-base-url-block");
+  if (urlBlock) urlBlock.hidden = !isCustomProvider(provider);
 }
 
 async function wizardNext1() {
   if (!tauri) return;
   const provider = $("ob-provider").value;
   const model = $("ob-model").value.trim();
+  const base_url = $("ob-base-url")?.value.trim() || "";
   const key = $("ob-api-key").value.trim();
   try {
-    if (needsKey(provider) && key) {
+    // Ключ (нужный или опциональный custom) — если введён.
+    if (showKeyBlock(provider) && key) {
       await tauri.core.invoke("set_api_key", { provider, key });
     }
     await tauri.core.invoke("save_config", {
-      patch: { provider: { name: provider, model } },
+      patch: { provider: { name: provider, model, base_url } },
     });
     config = await tauri.core.invoke("get_config");
     firstRun = false;
@@ -292,12 +330,7 @@ function bindWizard() {
     // Окно настроек прячется (а не закрывается) — повторное открытие мгновенно.
     tauri?.core?.invoke("hide_window", { label: "settings" }).catch(console.warn);
   });
-  $("ob-provider")?.addEventListener("change", () => {
-    const model = $("ob-model");
-    if (model) model.placeholder = MODEL_PLACEHOLDERS[$("ob-provider").value] || "";
-    const block = $("ob-key-block");
-    if (block) block.style.display = needsKey($("ob-provider").value) ? "" : "none";
-  });
+  $("ob-provider")?.addEventListener("change", applyWizardProviderVisibility);
 }
 
 // ── история (спека 4.6) ────────────────────────────────────
