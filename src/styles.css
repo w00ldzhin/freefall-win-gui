@@ -1,0 +1,192 @@
+/* freefall-win-gui — Command Box + overlay
+   Тёмная тема по умолчанию, оранжевый акцент Freefall (капля-teardrop).
+   Макет: PopoverView.swift (ширина 360), состояния: freefall-app-states-dark.png */
+
+:root {
+  --accent: #f97316;          /* оранжевый Freefall */
+  --accent-soft: #fdba74;
+  --bg: #17171a;
+  --bg-card: #212126;
+  --fg: #f4f4f5;
+  --fg-muted: #9ca3af;
+  --danger: #ef4444;
+  --ok: #22c55e;
+  --warn: #f59e0b;
+  --radius: 14px;
+}
+
+.theme-light {
+  --bg: #fafafa;
+  --bg-card: #ffffff;
+  --fg: #18181b;
+  --fg-muted: #6b7280;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  font-family: "Segoe UI", system-ui, sans-serif;
+  background: transparent;
+  color: var(--fg);
+  user-select: none;
+}
+
+.command-box {
+  width: 360px;
+  max-height: 560px;
+  margin: 8px;
+  padding: 12px 14px;
+  background: var(--bg);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: var(--radius);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* ── header ─────────────────────────────────────────────── */
+.cb-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.cb-brand { display: flex; align-items: center; gap: 8px; }
+
+.cb-logo {
+  width: 18px; height: 18px;
+  border-radius: 50% 50% 50% 0;
+  transform: rotate(-45deg);
+  background: linear-gradient(135deg, var(--accent-soft), var(--accent));
+  border: 2px solid #fff;
+}
+
+.cb-status { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+
+.status-dot {
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--fg-muted);
+}
+.status-dot.listening { background: var(--accent); }
+.status-dot.thinking  { background: var(--accent); animation: pulse 1.2s infinite; }
+.status-dot.working   { background: var(--accent); animation: pulse 0.8s infinite; }
+.status-dot.paused    { background: var(--warn); }
+.status-dot.error     { background: var(--danger); }
+.status-dot.done      { background: var(--ok); }
+
+@keyframes pulse { 50% { opacity: 0.35; } }
+
+.cb-gear {
+  background: none; border: none; color: var(--fg-muted);
+  font-size: 16px; cursor: pointer;
+}
+
+/* ── ask row ────────────────────────────────────────────── */
+.cb-ask {
+  display: flex; align-items: center; gap: 8px;
+  background: var(--bg-card);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+
+.cb-input {
+  flex: 1; min-width: 0;
+  background: none; border: none; outline: none;
+  color: var(--fg); font-size: 14px;
+}
+.cb-input::placeholder { color: var(--fg-muted); }
+
+.cb-hotkey-chip {
+  font-size: 11px; color: var(--fg-muted);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 6px; padding: 2px 6px; white-space: nowrap;
+}
+
+.cb-mic {
+  width: 34px; height: 34px; border-radius: 50%;
+  border: none; cursor: pointer;
+  background: var(--accent); color: #fff; font-size: 15px;
+}
+.cb-mic.recording {
+  background: var(--danger);
+  box-shadow: 0 0 0 4px rgba(239, 68, 68, 0.3);
+}
+
+/* ── modes ──────────────────────────────────────────────── */
+.cb-modes {
+  display: flex; gap: 4px;
+  background: var(--bg-card);
+  border-radius: 8px; padding: 3px;
+}
+
+.mode-btn {
+  flex: 1; border: none; border-radius: 6px;
+  background: none; color: var(--fg-muted);
+  font-size: 12px; padding: 6px 4px; cursor: pointer;
+}
+.mode-btn[aria-checked="true"] {
+  background: var(--accent); color: #fff; font-weight: 600;
+}
+.mode-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.cb-mode-note { font-size: 11px; color: var(--fg-muted); }
+
+/* ── task card ──────────────────────────────────────────── */
+.cb-task {
+  background: var(--bg-card);
+  border-radius: 10px; padding: 10px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+
+.cb-task-head { display: flex; align-items: center; gap: 8px; }
+.cb-task-now {
+  font-size: 10px; font-weight: 700; letter-spacing: 0.08em;
+  color: var(--accent); text-transform: uppercase;
+}
+.cb-task-title { flex: 1; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cb-task-timer { font-size: 12px; color: var(--fg-muted); font-variant-numeric: tabular-nums; }
+
+.cb-stop {
+  width: 26px; height: 26px; border: none; border-radius: 6px;
+  background: var(--danger); color: #fff; cursor: pointer; font-size: 10px;
+}
+
+.cb-steps { list-style: none; display: flex; flex-direction: column; gap: 4px; }
+.cb-steps li {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 12px; color: var(--fg-muted);
+}
+.cb-steps li.done   { color: var(--fg); }
+.cb-steps li.active { color: var(--accent); }
+.step-mark { width: 14px; text-align: center; }
+.step-dur { margin-left: auto; font-variant-numeric: tabular-nums; }
+
+/* ── footer ─────────────────────────────────────────────── */
+.cb-footer {
+  display: flex; justify-content: space-between;
+  font-size: 10px; color: var(--fg-muted);
+}
+
+/* ── confirm pill ───────────────────────────────────────── */
+.confirm-pill {
+  position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 10px;
+  background: var(--bg-card);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 999px; padding: 8px 12px;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.5);
+  font-size: 13px;
+}
+.confirm-countdown { color: var(--accent); font-weight: 700; font-variant-numeric: tabular-nums; }
+.confirm-cancel, .confirm-now {
+  border: none; border-radius: 999px; padding: 5px 12px;
+  font-size: 12px; cursor: pointer;
+}
+.confirm-cancel { background: rgba(255, 255, 255, 0.1); color: var(--fg); }
+.confirm-now    { background: var(--accent); color: #fff; font-weight: 600; }
+
+/* ── overlay ────────────────────────────────────────────── */
+.overlay-body { background: transparent; }
+#overlay-canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; }

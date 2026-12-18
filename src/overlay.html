@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Freefall Overlay</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="theme-dark overlay-body">
+  <!--
+    Overlay: прозрачное always-on-top окно поверх экрана.
+    В MVP: индикатор "полёта к цели" (computer.safety.started target)
+    и отметки выполненных кликов (computer.command.results).
+    TODO(sprint-2+): draw-слой (x-draw), follow-окнам/элементам, draw.event.
+    Окно click-through: set_ignore_cursor_events(true) на стороне Rust.
+  -->
+  <canvas id="overlay-canvas"></canvas>
+  <script src="app.js"></script>
+</body>
+</html>

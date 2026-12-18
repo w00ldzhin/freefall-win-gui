@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Freefall</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="theme-dark">
+  <!--
+    Command Box: главное окно freefall-win-gui.
+    Макет повторяет PopoverView.swift из upstream (ширина 360):
+    header (статус + gear), ask-поле с чипом шортката, mic-кнопка (PTT),
+    segmented control режимов, карточка задачи с таймлайном шагов.
+    TODO(sprint-1): привязать brain_status/send_task через app.js,
+    PTT через global-shortcut + WASAPI, confirm-pill из confirm.request.
+  -->
+  <main id="command-box" class="command-box">
+    <header class="cb-header">
+      <div class="cb-brand">
+        <span class="cb-logo" aria-hidden="true"></span>
+        <span class="cb-status" id="cb-status">
+          <span class="status-dot" id="status-dot"></span>
+          <span id="status-label">Idle</span>
+        </span>
+      </div>
+      <button class="cb-gear" id="btn-settings" title="Настройки (Settings)" aria-label="Settings">⚙</button>
+    </header>
+
+    <section class="cb-ask">
+      <input
+        id="ask-input"
+        class="cb-input"
+        type="text"
+        placeholder="Ask Freefall to do something"
+        autocomplete="off"
+        spellcheck="false"
+      />
+      <span class="cb-hotkey-chip" id="hotkey-chip" title="Глобальный шорткат Command Box">Ctrl+Space</span>
+      <button class="cb-mic" id="btn-mic" title="Push-to-Talk (hold)" aria-label="Push to talk">🎙</button>
+    </section>
+
+    <section class="cb-modes" role="radiogroup" aria-label="Режим исполнения">
+      <button class="mode-btn" data-mode="dry-run" role="radio" aria-checked="true">Dry-run</button>
+      <button class="mode-btn" data-mode="background" role="radio" aria-checked="false">Background</button>
+      <button class="mode-btn" data-mode="drive" role="radio" aria-checked="false" disabled>Drive</button>
+    </section>
+    <p class="cb-mode-note" id="mode-note">Показывает, что делалось бы. Ничего не нажимается.</p>
+
+    <section class="cb-task" id="task-card" hidden>
+      <div class="cb-task-head">
+        <span class="cb-task-now">Now</span>
+        <span class="cb-task-title" id="task-title">—</span>
+        <span class="cb-task-timer" id="task-timer">0:00</span>
+        <button class="cb-stop" id="btn-stop" title="Остановить (Esc×2)">■</button>
+      </div>
+      <ol class="cb-steps" id="step-timeline"></ol>
+    </section>
+
+    <footer class="cb-footer">
+      <span id="brain-state" class="brain-state">brain: …</span>
+      <span id="version" class="version"></span>
+    </footer>
+  </main>
+
+  <!-- Confirm pill: показывается по confirm.request, countdown + Cancel/Now -->
+  <div id="confirm-pill" class="confirm-pill" hidden>
+    <span class="confirm-summary" id="confirm-summary"></span>
+    <span class="confirm-countdown" id="confirm-countdown"></span>
+    <button class="confirm-cancel" id="confirm-cancel">Cancel</button>
+    <button class="confirm-now" id="confirm-now">Now</button>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

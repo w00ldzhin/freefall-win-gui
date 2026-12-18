@@ -1,0 +1,182 @@
+// freefall-win-gui — мост frontend ↔ Rust (Tauri commands + events).
+// Чистый JS, без фреймворков. Использует window.__TAURI__ (withGlobalTauri: true).
+//
+// TODO(sprint-0): app_version/get_config/brain_status/start_brain/send_task —
+//   подключить к реальным командам src-tauri/src/commands.rs.
+// TODO(sprint-1): события brain → UI (computer.label.updated, task.updated,
+//   computer.commands, confirm.request, clock.report) через window.__TAURI__.event.listen.
+
+"use strict";
+
+const tauri = window.__TAURI__ || null;
+
+const $ = (id) => document.getElementById(id);
+
+// ── состояния из computer.label.updated (protocol: LabelUpdated) ──
+const STATE_CLASS = {
+  Idle: "",
+  Listening: "listening",
+  Thinking: "thinking",
+  Working: "working",
+  Paused: "paused",
+  "Waiting for you": "thinking",
+  Error: "error",
+  Done: "done",
+};
+
+function setLabel(label) {
+  const dot = $("status-dot");
+  const text = $("status-label");
+  if (dot) dot.className = "status-dot " + (STATE_CLASS[label] ?? "");
+  if (text) text.textContent = label;
+}
+
+// ── инициализация ─────────────────────────────────────────
+async function init() {
+  if (!tauri) {
+    // Запуск в обычном браузере (разработка вёрстки) — без Rust-бэкенда.
+    setLabel("Idle");
+    const v = $("version");
+    if (v) v.textContent = "dev (no tauri)";
+    return;
+  }
+  try {
+    const version = await tauri.core.invoke("app_version").catch(() => "0.1.0");
+    const v = $("version");
+    if (v) v.textContent = "v" + version;
+
+    const status = await tauri.core.invoke("brain_status");
+    renderBrainStatus(status);
+  } catch (err) {
+    console.warn("init:", err);
+  }
+}
+
+function renderBrainStatus(status) {
+  const el = $("brain-state");
+  if (!el || !status) return;
+  el.textContent = status.running
+    ? `brain: ws://127.0.0.1:${status.port}${status.verified ? " (verified)" : ""}`
+    : "brain: not running";
+}
+
+// ── отправка задачи (input.text.append) ───────────────────
+async function sendTask() {
+  const input = $("ask-input");
+  const text = input?.value?.trim();
+  if (!text || !tauri) return;
+  const mode = document.querySelector(".mode-btn[aria-checked='true']")?.dataset.mode || "dry-run";
+  try {
+    await tauri.core.invoke("send_task", { text, mode });
+    input.value = "";
+    $("task-card").hidden = false;
+    $("task-title").textContent = text;
+    setLabel("Thinking");
+  } catch (err) {
+    console.warn("send_task:", err);
+  }
+}
+
+// ── режимы ────────────────────────────────────────────────
+const MODE_NOTES = {
+  "dry-run": "Показывает, что делалось бы. Ничего не нажимается.",
+  background: "Работает внутри целевого приложения. Курсор остаётся на месте.",
+  drive: "Использует реальные мышь и клавиатуру. Движение — взять управление.",
+};
+
+function selectMode(btn) {
+  if (btn.disabled) return;
+  document.querySelectorAll(".mode-btn").forEach((b) => b.setAttribute("aria-checked", "false"));
+  btn.setAttribute("aria-checked", "true");
+  const note = $("mode-note");
+  if (note) note.textContent = MODE_NOTES[btn.dataset.mode] || "";
+  if (tauri) tauri.core.invoke("set_mode", { mode: btn.dataset.mode }).catch(console.warn);
+}
+
+// ── confirm pill (confirm.request → confirm.reply) ────────
+let confirmTimer = null;
+
+function showConfirm(req) {
+  const pill = $("confirm-pill");
+  if (!pill) return;
+  pill.hidden = false;
+  pill.dataset.confirmId = req.confirm_id;
+  $("confirm-summary").textContent = req.summary || "Подтвердите действие";
+  let left = Math.ceil(req.countdown_s ?? 30);
+  const cd = $("confirm-countdown");
+  cd.textContent = left + "s";
+  clearInterval(confirmTimer);
+  confirmTimer = setInterval(() => {
+    left -= 1;
+    cd.textContent = Math.max(left, 0) + "s";
+    if (left <= 0) {
+      clearInterval(confirmTimer);
+      // Таймаут = отказ (правило протокола): brain сам посчитает отказ по таймауту,
+      // но клиент также отвечает явно.
+      replyConfirm(req.confirm_id, false);
+      hideConfirm();
+    }
+  }, 1000);
+}
+
+function hideConfirm() {
+  clearInterval(confirmTimer);
+  const pill = $("confirm-pill");
+  if (pill) pill.hidden = true;
+}
+
+function replyConfirm(confirmId, approved) {
+  if (!tauri) return;
+  tauri.core.invoke("confirm", { confirmId, approved }).catch(console.warn);
+}
+
+// ── PTT (заглушка UI; запись аудио — sprint-3) ────────────
+function toggleMic() {
+  const mic = $("btn-mic");
+  if (!mic) return;
+  mic.classList.toggle("recording");
+  setLabel(mic.classList.contains("recording") ? "Listening" : "Idle");
+  // TODO(sprint-3): hold/release global shortcut → kind=2 PCM16 24kHz кадры
+  //   → input.audio.end; on-device STT fallback при error.speech_fallback.
+}
+
+// ── wire ──────────────────────────────────────────────────
+document.addEventListener("DOMContentLoaded", () => {
+  init();
+
+  const ask = $("ask-input");
+  ask?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") sendTask();
+  });
+
+  document.querySelectorAll(".mode-btn").forEach((b) => {
+    b.addEventListener("click", () => selectMode(b));
+  });
+
+  $("btn-mic")?.addEventListener("click", toggleMic);
+  $("btn-stop")?.addEventListener("click", () => {
+    setLabel("Paused");
+    if (tauri) tauri.core.invoke("stop_task").catch(console.warn);
+  });
+  $("btn-settings")?.addEventListener("click", () => {
+    // TODO(sprint-4): окно настроек (провайдеры/модели/голос/шорткаты/privacy)
+  });
+
+  $("confirm-cancel")?.addEventListener("click", () => {
+    const id = $("confirm-pill")?.dataset?.confirmId;
+    replyConfirm(id, false);
+    hideConfirm();
+  });
+  $("confirm-now")?.addEventListener("click", () => {
+    const id = $("confirm-pill")?.dataset?.confirmId;
+    replyConfirm(id, true);
+    hideConfirm();
+  });
+
+  // События brain → UI (sprint-1):
+  // listen("computer.label.updated", e => setLabel(e.payload.label));
+  // listen("task.updated", e => renderTask(e.payload));
+  // listen("confirm.request", e => { pill.dataset.confirmId = e.payload.confirm_id; showConfirm(e.payload); });
+  // listen("computer.commands", e => renderPlanned(e.payload.cmds));
+  // listen("clock.report", e => renderClocks(e.payload));
+});
