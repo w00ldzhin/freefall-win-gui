@@ -1,5 +1,5 @@
 //! WebSocket session with the brain: session.create → event loop →
-//! screen capture pipeline (Sprint 1.1).
+//! screen capture pipeline (Sprint 1.1) → command execution (Sprint 1.2).
 //!
 //! Reference implementations:
 //! - macOS: `app/Sources/FreefallClient/BrainConnection.swift` (one WebSocket
@@ -9,17 +9,19 @@
 //!
 //! The socket is split into a receive task (brain → client events) and a
 //! send task (client → brain messages), so the capture pipeline can stream
-//! frames while the UI reads events.
+//! frames and the event router can execute command batches while the UI
+//! reads events.
 //!
 //! TODO(sprint-2+):
 //! - verify the owner_proof from session.created before the first command;
-//! - send computer.command.results / computer.input.nack / confirm.reply
-//!   from the UI; typed payload parsing for commands/confirmations.
+//! - typed handling of confirm.request in the UI (sprint 2 pill).
 
-use crate::protocol::{Envelope, MediaHeader, SessionCreate};
+use crate::executor::{is_resting_label, CommandQueue, Executor, Mode};
+use crate::protocol::{Commands, Envelope, LabelUpdated, MediaHeader, SessionCreate};
 use futures_util::{SinkExt, StreamExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
@@ -27,13 +29,34 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// A live session: events from the brain, messages to the brain, and the
-/// screen capture pipeline.
+/// Cloneable handle for sending envelopes to a live session (the send task
+/// writes them onto the socket).
+#[derive(Clone)]
+pub struct SessionHandle {
+    out: mpsc::UnboundedSender<Message>,
+}
+
+impl SessionHandle {
+    /// Queue one raw message for the socket.
+    pub fn send_message(&self, message: Message) -> Result<(), String> {
+        self.out
+            .send(message)
+            .map_err(|_| "session closed".to_string())
+    }
+
+    /// Serialize and queue one envelope (client → brain).
+    pub fn send_envelope(&self, envelope: &Envelope) -> Result<(), String> {
+        let text = serde_json::to_string(envelope).map_err(|e| e.to_string())?;
+        self.send_message(Message::Text(text.into()))
+    }
+}
+
+/// A live session: events from the brain, a send handle, and the screen
+/// capture pipeline.
 pub struct Session {
+    handle: SessionHandle,
     /// brain → client envelopes (text frames).
     events: mpsc::UnboundedReceiver<Envelope>,
-    /// client → brain messages; the send task drains this onto the socket.
-    out: mpsc::UnboundedSender<Message>,
     capture: Mutex<Option<CaptureTask>>,
 }
 
@@ -125,10 +148,15 @@ impl Session {
         });
 
         Ok(Session {
+            handle: SessionHandle { out: out_tx },
             events: events_rx,
-            out: out_tx,
             capture: Mutex::new(None),
         })
+    }
+
+    /// A cloneable send handle for this session.
+    pub fn handle(&self) -> SessionHandle {
+        self.handle.clone()
     }
 
     /// The next event from the brain (None when the session closed).
@@ -137,11 +165,8 @@ impl Session {
     }
 
     /// Send one envelope (client → brain).
-    pub async fn send_envelope(&self, envelope: &Envelope) -> Result<(), String> {
-        let text = serde_json::to_string(envelope).map_err(|e| e.to_string())?;
-        self.out
-            .send(Message::Text(text.into()))
-            .map_err(|_| "session closed".to_string())
+    pub fn send_envelope(&self, envelope: &Envelope) -> Result<(), String> {
+        self.handle.send_envelope(envelope)
     }
 
     /// Start the screen capture pipeline: a dedicated std::thread (WGC/D3D11
@@ -160,7 +185,7 @@ impl Session {
             use crate::capture::SentFrame;
 
             let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<SentFrame>();
-            let out = self.out.clone();
+            let handle = self.handle.clone();
             // Forwarding task: meta text first, then the binary frame.
             tokio::spawn(async move {
                 while let Some(frame) = frame_rx.recv().await {
@@ -171,10 +196,10 @@ impl Session {
                             continue;
                         }
                     };
-                    if out.send(Message::Text(meta_text.into())).is_err() {
+                    if handle.send_message(Message::Text(meta_text.into())).is_err() {
                         break;
                     }
-                    if out.send(Message::Binary(frame.binary.into())).is_err() {
+                    if handle.send_message(Message::Binary(frame.binary.into())).is_err() {
                         break;
                     }
                 }
@@ -210,4 +235,96 @@ impl Session {
         let mut guard = self.capture.lock().expect("capture state poisoned");
         *guard = None; // Drop stops the thread
     }
+}
+
+/// Route brain events until the session closes (Sprint 1.2):
+///
+/// - `computer.commands` → pending queue → executor → `computer.command.results`
+///   back to the brain, and the planned steps + results to the UI;
+/// - `computer.label.updated` with a resting label (`Listening`/`Paused`) →
+///   drop the pending queue (protocol: a client drops its pending commands
+///   and releases held input on it);
+/// - `task.updated`, `say`, `error`, `confirm.request`, `session.created` →
+///   straight to the UI.
+///
+/// The router owns the Session: when the session closes it drops, which
+/// stops the capture pipeline through `CaptureTask::drop`.
+pub fn spawn_event_router(app: AppHandle, mut session: Session, mode: Mode) {
+    let executor = Executor;
+    let mut queue = CommandQueue::new();
+    let clock = std::time::Instant::now();
+    tokio::spawn(async move {
+        while let Some(event) = session.next_event().await {
+            match event.kind.as_str() {
+                "computer.commands" => {
+                    let batch: Commands = match serde_json::from_value(event.data) {
+                        Ok(batch) => batch,
+                        Err(e) => {
+                            log::warn!("computer.commands: {e}");
+                            continue;
+                        }
+                    };
+                    queue.push_batch(batch.cmds);
+                    let cmds = queue.drain();
+                    let now = clock.elapsed().as_secs_f64();
+                    // Sprint 1.2: dry-run and guide only; nothing is bound
+                    // (no Private mode yet) and there is no drive consent.
+                    let results = executor.execute_batch(&cmds, mode, now, false, false);
+                    let payload = serde_json::json!({ "results": results });
+                    if session
+                        .handle()
+                        .send_envelope(&Envelope::client("computer.command.results", payload))
+                        .is_err()
+                    {
+                        log::info!("results send failed: session closed");
+                        break;
+                    }
+                    // UI: the planned steps, then their results.
+                    let _ = app.emit("agent:planned", &cmds);
+                    let _ = app.emit("agent:results", &results);
+                }
+                "computer.label.updated" => {
+                    let label: LabelUpdated = match serde_json::from_value(event.data) {
+                        Ok(label) => label,
+                        Err(e) => {
+                            log::warn!("computer.label.updated: {e}");
+                            continue;
+                        }
+                    };
+                    if is_resting_label(&label.label) {
+                        let dropped = queue.clear();
+                        if dropped > 0 {
+                            log::info!(
+                                "resting label {}: dropped {dropped} pending commands",
+                                label.label
+                            );
+                        }
+                    }
+                    let _ = app.emit("agent:label", &label);
+                }
+                "task.updated" => {
+                    let _ = app.emit("agent:task", event.data);
+                }
+                "say" => {
+                    let _ = app.emit("agent:say", event.data);
+                }
+                "error" => {
+                    let _ = app.emit("agent:error", event.data);
+                }
+                "confirm.request" => {
+                    // The UI pill lands in sprint 2; emit so nothing is lost.
+                    let _ = app.emit("agent:confirm", event.data);
+                }
+                "session.created" => {
+                    // TODO(sprint-4): verify owner_proof before acting on the brain.
+                    let _ = app.emit("agent:state", event.data);
+                }
+                other => {
+                    log::debug!("event {other} passed through to the UI");
+                    let _ = app.emit("agent:event", &event);
+                }
+            }
+        }
+        log::info!("event router ended: session closed");
+    });
 }

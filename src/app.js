@@ -73,8 +73,113 @@ async function sendTask() {
     $("task-title").textContent = text;
     setLabel("Thinking");
   } catch (err) {
-    console.warn("send_task:", err);
+    setLabel("Error");
+    addStep("error", String(err));
   }
+}
+
+// ── события агента (Tauri-эмиты из session router) ────────
+function bindAgentEvents() {
+  const t = window.__TAURI__;
+  if (!t?.event?.listen) return; // вёрстка в обычном браузере
+
+  t.event.listen("agent:label", (e) => {
+    setLabel(e.payload?.label || "Idle");
+  });
+
+  t.event.listen("agent:task", (e) => {
+    const task = e.payload;
+    if (!task) return;
+    $("task-card").hidden = false;
+    $("task-title").textContent = task.title || "—";
+    if (task.state === "done") setLabel("Done");
+    if (task.state === "stopped") setLabel("Paused");
+  });
+
+  // Запланированные шаги (computer.commands → executor).
+  t.event.listen("agent:planned", (e) => {
+    renderPlanned(e.payload || []);
+  });
+
+  // Результаты исполнения (computer.command.results).
+  t.event.listen("agent:results", (e) => {
+    renderResults(e.payload || []);
+  });
+
+  t.event.listen("agent:say", (e) => {
+    addStep("say", e.payload?.text || "");
+  });
+
+  t.event.listen("agent:error", (e) => {
+    setLabel("Error");
+    addStep("error", `${e.payload?.code || "error"}: ${e.payload?.message || ""}`);
+  });
+
+  t.event.listen("agent:state", (e) => {
+    const st = e.payload;
+    const el = $("brain-state");
+    if (el && st?.provider) {
+      el.textContent = `brain: ${st.brain || "?"} · ${st.provider}`;
+    }
+  });
+
+  // Подтверждения (pill UI — sprint 2; уже показываем с countdown).
+  t.event.listen("agent:confirm", (e) => {
+    if (e.payload) showConfirm(e.payload);
+  });
+}
+
+// ── таймлайн шагов ────────────────────────────────────────
+function renderPlanned(cmds) {
+  const list = $("step-timeline");
+  if (!list) return;
+  list.innerHTML = "";
+  for (const c of cmds) {
+    const li = document.createElement("li");
+    li.dataset.cmdId = c.cmd_id;
+    const mark = document.createElement("span");
+    mark.className = "step-mark";
+    mark.textContent = "•";
+    const line = document.createElement("span");
+    line.className = "step-line";
+    line.textContent = c.line; // textContent: текст модели не HTML
+    li.append(mark, line);
+    list.appendChild(li);
+  }
+}
+
+function renderResults(results) {
+  const list = $("step-timeline");
+  if (!list) return;
+  for (const r of results) {
+    // Сравнение через dataset, не через селектор: cmd_id приходит из brain.
+    const li = Array.from(list.children).find((el) => el.dataset?.cmdId === r.cmd_id);
+    if (!li) continue;
+    li.classList.add(r.ok ? "done" : "failed");
+    const mark = li.querySelector(".step-mark");
+    if (mark) mark.textContent = r.ok ? "✓" : "✕";
+    if (!r.ok && r.error) {
+      const dur = document.createElement("span");
+      dur.className = "step-dur";
+      dur.textContent = r.error;
+      li.appendChild(dur);
+    }
+  }
+}
+
+function addStep(kind, text) {
+  const list = $("step-timeline");
+  if (!list) return;
+  const li = document.createElement("li");
+  li.className = kind === "error" ? "failed" : "done";
+  const mark = document.createElement("span");
+  mark.className = "step-mark";
+  mark.textContent = kind === "error" ? "✕" : "💬";
+  const line = document.createElement("span");
+  line.className = "step-line";
+  line.textContent = text;
+  li.append(mark, line);
+  list.appendChild(li);
 }
 
 // ── режимы ────────────────────────────────────────────────
@@ -173,10 +278,5 @@ document.addEventListener("DOMContentLoaded", () => {
     hideConfirm();
   });
 
-  // События brain → UI (sprint-1):
-  // listen("computer.label.updated", e => setLabel(e.payload.label));
-  // listen("task.updated", e => renderTask(e.payload));
-  // listen("confirm.request", e => { pill.dataset.confirmId = e.payload.confirm_id; showConfirm(e.payload); });
-  // listen("computer.commands", e => renderPlanned(e.payload.cmds));
-  // listen("clock.report", e => renderClocks(e.payload));
+  bindAgentEvents();
 });

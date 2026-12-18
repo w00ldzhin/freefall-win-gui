@@ -148,7 +148,7 @@ impl BrainSupervisor {
         python: &Path,
         host: &str,
         port: u16,
-        token: &str,
+        provider_spec: &str,
         serve_args: &[String],
         keys: &[(String, String)],
     ) -> Result<Child, String> {
@@ -165,10 +165,17 @@ impl BrainSupervisor {
             host,
             "--port",
             &port.to_string(),
+            "--provider",
+            provider_spec,
         ]);
         cmd.args(serve_args);
         cmd.env("FREEFALL_EXIT_WITH_APP", "1");
-        cmd.env("FREEFALL_OWNER_TOKEN", token);
+        // TODO(sprint-4): the owner handshake — set FREEFALL_OWNER_TOKEN here
+        // and verify the brain's owner_proof in session.created. Until the
+        // client sends a proof, a token-bound brain would refuse this session
+        // ("this brain serves only the app that started it"), so the token
+        // stays with the supervisor (state.owner_token) and is not passed:
+        // the brain serves local clients on loopback, as when started by hand.
         for (key, value) in keys {
             cmd.env(key, value);
         }
@@ -246,7 +253,8 @@ impl BrainSupervisor {
         let python = resolve_python(config)?;
         let token = new_owner_token();
         let keys = provider_keys(config);
-        let child = Self::spawn(&python, &host, port, &token, &config.brain.serve_args, &keys)?;
+        let spec = provider_spec(config);
+        let child = Self::spawn(&python, &host, port, &spec, &config.brain.serve_args, &keys)?;
 
         if !wait_listening(&host, port, START_WAIT).await {
             // TODO: tail the brain log (last 200 lines) and turn it into a
@@ -319,6 +327,25 @@ fn resolve_python(config: &Config) -> Result<PathBuf, String> {
         return Err(format!("brain python not found: {path:?}"));
     }
     Ok(Path::new("python").to_path_buf())
+}
+
+/// The brain's `--provider` spec: "vendor:model" (the shape the macOS app
+/// sends). Demo → `fake:demo`: the scripted demo model — no key, dry-run
+/// only, which is what a fresh install starts on.
+fn provider_spec(config: &Config) -> String {
+    let vendor: String = match config.provider.name.as_str() {
+        "OpenRouter" => "openrouter".into(),
+        "OpenAI" => "openai".into(),
+        "Anthropic" => "anthropic".into(),
+        "Gemini" => "gemini".into(),
+        "DeepSeek" => "deepseek".into(),
+        "Local" => "ollama".into(),
+        "ChatGPT" => "chatgpt".into(),
+        "Demo" => "fake".into(),
+        // An unknown name: treat it as the vendor itself (lowercased).
+        other => other.to_ascii_lowercase(),
+    };
+    format!("{vendor}:{}", config.provider.model)
 }
 
 /// Provider keys: read from the environment by the configured variable name

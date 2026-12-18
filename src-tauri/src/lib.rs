@@ -6,6 +6,7 @@ pub mod brain;
 pub mod capture;
 pub mod commands;
 pub mod config;
+pub mod executor;
 pub mod protocol;
 pub mod session;
 pub mod winapi;
@@ -15,6 +16,10 @@ use std::sync::{Arc, Mutex};
 pub struct AppState {
     pub config: Mutex<config::Config>,
     pub brain: Arc<brain::BrainSupervisor>,
+    /// The live session's send handle while a session is up; None before
+    /// the first send_task (the router owns the Session itself and drops it
+    /// — with the capture pipeline — when the session closes).
+    pub session: Mutex<Option<session::SessionHandle>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -27,6 +32,7 @@ pub fn run() {
     let state = Arc::new(AppState {
         config: Mutex::new(config::Config::default()),
         brain: Arc::new(brain::BrainSupervisor::new()),
+        session: Mutex::new(None),
     });
 
     tauri::Builder::default()

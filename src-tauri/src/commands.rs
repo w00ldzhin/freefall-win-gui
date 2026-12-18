@@ -6,11 +6,18 @@
 
 use crate::brain::{BrainStatus, BrainSupervisor};
 use crate::config::Config;
+use crate::executor::Mode;
+use crate::protocol::{Envelope, SessionCreate};
+use crate::session::{spawn_event_router, Session};
 use crate::AppState;
 use serde::Serialize;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::State;
+
+/// Capture tick: at most 4 frames per second. The FrameGate drops the
+/// unchanged ones, and Windows only sends changed frames anyway.
+const CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
 
 #[tauri::command]
 pub fn app_version(app: tauri::AppHandle) -> String {
@@ -52,29 +59,105 @@ pub async fn stop_brain(state: State<'_, Arc<AppState>>) -> Result<(), String> {
         .map_err(|e| e.to_string())?
 }
 
+fn brain_url(config: &Config) -> String {
+    format!("ws://{}:{}/v1/session", config.brain.host, config.brain.port)
+}
+
+/// The session.create for a Sprint 1.2 client: dry-run and guide only
+/// (background acts in sprint 2 with the UIA backend, drive with the consent
+/// UI), full-screen capture, platform windows. The owner handshake fields
+/// stay empty until sprint 4.
+fn build_session_create(mode: &Mode, _config: &Config) -> SessionCreate {
+    SessionCreate {
+        client: Some(format!(
+            "freefall-win-gui/{}",
+            env!("CARGO_PKG_VERSION")
+        )),
+        // TODO: the real display list (winapi monitors) — the brain defaults
+        // to its own OS assumption until then.
+        displays: None,
+        modes: vec!["dry-run".to_string(), "guide".to_string()],
+        mode: mode.as_str().to_string(),
+        input_backend: Some(
+            if *mode == Mode::Guide { "none" } else { "dry-run" }.to_string(),
+        ),
+        target_app: None,
+        // ax.query/ax.elements/live/voice.out/draw land in later sprints.
+        capabilities: vec![],
+        drive_consent: None,
+        capture: Some("screen".to_string()),
+        confirmations: Some(true),
+        platform: Some("windows".to_string()),
+        app_notes: None,
+        owner_nonce: None,
+        owner_proof: None,
+    }
+}
+
+/// Send a task from the Command Box: raise the session when there is none
+/// (connect, start the background capture, spawn the event router), then
+/// enqueue `input.text.append`.
 #[tauri::command]
 pub async fn send_task(
     state: State<'_, Arc<AppState>>,
+    app: tauri::AppHandle,
     text: String,
     mode: Option<String>,
 ) -> Result<(), String> {
-    // TODO(sprint-1): enqueue input.text.append into the active session; with
-    // no session, start the brain + session first (session.rs::connect_and_create).
-    let _ = (state, text, mode);
-    Err("session is not wired yet (sprint-1)".to_string())
+    if text.trim().is_empty() {
+        return Err("empty request".to_string());
+    }
+    let mode = match mode.as_deref() {
+        None | Some("dry-run") => Mode::DryRun,
+        Some("guide") => Mode::Guide,
+        Some("background") | Some("drive") => {
+            return Err(
+                "background and drive modes land in sprint 2; dry-run and guide work now"
+                    .to_string(),
+            )
+        }
+        Some(other) => return Err(format!("unknown mode {other}")),
+    };
+
+    let arc = state.inner().clone();
+    // Reuse the live session or raise a new one. The guard never crosses an
+    // await: the handle is cloned out first.
+    let handle = {
+        let existing = arc.session.lock().map_err(|e| e.to_string())?.clone();
+        match existing {
+            Some(handle) => handle,
+            None => {
+                let config = arc.config.lock().map_err(|e| e.to_string())?.clone();
+                let url = brain_url(&config);
+                let create = build_session_create(&mode, &config);
+                let session = Session::connect(&url, &create).await?;
+                session.start_capture(CAPTURE_INTERVAL).await?;
+                let handle = session.handle();
+                spawn_event_router(app, session, mode);
+                *arc.session.lock().map_err(|e| e.to_string())? = Some(handle.clone());
+                handle
+            }
+        }
+    };
+
+    handle.send_envelope(&Envelope::client(
+        "input.text.append",
+        serde_json::json!({ "text": text }),
+    ))?;
+    Ok(())
 }
 
 #[tauri::command]
 pub fn confirm(state: State<'_, Arc<AppState>>, confirm_id: String, approved: bool) -> Result<(), String> {
-    // TODO(sprint-2): confirm.reply into the active session.
-    let _ = state;
+    // TODO(sprint-2): confirm.reply into the active session (the UI pill).
     log::debug!("confirm {confirm_id} approved={approved}");
+    let _ = state;
     Ok(())
 }
 
 #[tauri::command]
 pub fn set_mode(state: State<'_, Arc<AppState>>, mode: String) -> Result<(), String> {
-    if !matches!(mode.as_str(), "dry-run" | "background" | "drive" | "guide") {
+    if Mode::parse(&mode).is_none() {
         return Err(format!("unknown mode {mode}"));
     }
     let mut config = state.config.lock().map_err(|e| e.to_string())?;
@@ -82,11 +165,19 @@ pub fn set_mode(state: State<'_, Arc<AppState>>, mode: String) -> Result<(), Str
     Ok(())
 }
 
+/// The Stop button: the Esc×2 equivalent — tell the brain the input was
+/// released with the escape scope; the brain stops the run and settles on a
+/// resting label (which also drops our pending queue, sprint 1.2 rule).
 #[tauri::command]
 pub fn stop_task(state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    // TODO(sprint-1): computer.input.nack {scope: "escape"} + cancel the run.
-    let _ = state;
-    Ok(())
+    let handle = { state.session.lock().map_err(|e| e.to_string())?.clone() };
+    match handle {
+        Some(handle) => handle.send_envelope(&Envelope::client(
+            "computer.input.nack",
+            serde_json::json!({ "scope": "escape", "cmd_ids": [], "released": [] }),
+        )),
+        None => Err("no active session".to_string()),
+    }
 }
 
 // ── doctor ─────────────────────────────────────────────────────────────────

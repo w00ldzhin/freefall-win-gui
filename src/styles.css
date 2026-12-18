@@ -160,8 +160,10 @@ body {
 }
 .cb-steps li.done   { color: var(--fg); }
 .cb-steps li.active { color: var(--accent); }
-.step-mark { width: 14px; text-align: center; }
-.step-dur { margin-left: auto; font-variant-numeric: tabular-nums; }
+.cb-steps li.failed { color: var(--danger); }
+.step-mark { width: 14px; text-align: center; flex-shrink: 0; }
+.step-line { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.step-dur { margin-left: auto; font-variant-numeric: tabular-nums; flex-shrink: 0; }
 
 /* ── footer ─────────────────────────────────────────────── */
 .cb-footer {
