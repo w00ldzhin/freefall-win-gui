@@ -80,10 +80,10 @@ impl BrainSupervisor {
     }
 
     /// The first free port after `port` (up to `count` of them).
+    /// checked_add: a port above 65535 overflows to None instead of wrapping.
     pub fn next_free_port(host: &str, port: u16, count: u16) -> Option<u16> {
         (1..=count).find_map(|step| {
             port.checked_add(step)
-                .filter(|candidate| *candidate <= 65535)
                 .filter(|candidate| Self::port_is_free(host, *candidate))
         })
     }
@@ -95,9 +95,12 @@ impl BrainSupervisor {
     pub async fn probe(host: &str, port: u16) -> bool {
         use futures_util::StreamExt;
         use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
         let url = format!("ws://{host}:{port}/v1/freefall-probe");
-        let Ok((mut ws, _)) = tokio::time::timeout(
+        // timeout(...) resolves to Result<Result<(stream, _), Error>, Elapsed>:
+        // both layers must be Ok before there is a stream.
+        let Ok(Ok((mut ws, _))) = tokio::time::timeout(
             Duration::from_secs(2),
             tokio_tungstenite::connect_async(url.as_str()),
         )
@@ -111,7 +114,9 @@ impl BrainSupervisor {
                 while let Some(msg) = ws.next().await {
                     match msg {
                         Ok(Message::Close(Some(frame))) => {
-                            return frame.code == 1008
+                            // 1008 = CloseCode::Policy (tungstenite 0.26 parses
+                            // the wire code into the enum).
+                            return frame.code == CloseCode::Policy
                                 && frame.reason.as_str() == "expected /v1/session";
                         }
                         Ok(Message::Close(None)) => return false,

@@ -14,7 +14,9 @@ pub fn init_dpi_awareness() -> bool {
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
     // SAFETY: a process-wide setting, called once at startup before windows.
-    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).as_bool() }
+    // windows-rs maps the BOOL return to Result<()>; it fails when the context
+    // was already set (by a manifest) — fine either way (as in upstream win::init).
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_ok() }
 }
 
 /// Primary monitor size in physical pixels.

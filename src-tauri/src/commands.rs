@@ -49,7 +49,7 @@ pub async fn stop_brain(state: State<'_, Arc<AppState>>) -> Result<(), String> {
     let brain = state.brain.clone();
     tauri::async_runtime::spawn_blocking(move || brain.stop())
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -114,7 +114,7 @@ pub struct DoctorReport {
 /// port, local OpenAI-compatible servers, provider and key state. Never holds
 /// a key, a request text or anything seen on screen.
 #[tauri::command]
-pub async fn doctor(state: State<'_, Arc<AppState>>) -> DoctorReport {
+pub async fn doctor(state: State<'_, Arc<AppState>>) -> Result<DoctorReport, String> {
     let config = state.config.lock().map(|c| c.clone()).unwrap_or_default();
 
     let brain_listening = !BrainSupervisor::port_is_free(&config.brain.host, config.brain.port);
@@ -167,12 +167,12 @@ pub async fn doctor(state: State<'_, Arc<AppState>>) -> DoctorReport {
         },
     };
 
-    DoctorReport {
+    Ok(DoctorReport {
         brain_listening,
         brain_url,
         local_servers,
         provider: config.provider.name,
         model: config.provider.model,
         key_state,
-    }
+    })
 }

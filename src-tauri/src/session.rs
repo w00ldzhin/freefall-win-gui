@@ -15,10 +15,11 @@
 
 use crate::protocol::{Envelope, MediaHeader, SessionCreate};
 use futures_util::{SinkExt, StreamExt};
+use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
-pub type WsStream = WebSocketStream<MaybeTlsStream>;
+pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// Connect and send session.create — the first frame of every session
 /// (the server gives it a 10 s timeout, then closes with

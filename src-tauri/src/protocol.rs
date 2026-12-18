@@ -20,7 +20,7 @@ pub const MEDIA_SCREEN_FRAME: u8 = 1;
 pub const MEDIA_AUDIO_IN: u8 = 2;
 pub const MEDIA_VOICE_OUT: u8 = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MediaHeader {
     pub kind: u8,
     pub ts: f64,
