@@ -53,8 +53,31 @@ pub fn run() {
             commands::stop_task,
             commands::doctor,
             commands::list_target_apps,
+            commands::overlay_metrics,
         ])
-        .setup(|_app| {
+        .setup(|app| {
+            // The overlay window: click-through, kept out of every screen
+            // capture (the model never sees its own markers), sized to the
+            // primary monitor.
+            #[cfg(target_os = "windows")]
+            {
+                use tauri::{Manager, PhysicalPosition, PhysicalSize};
+                if let Some(overlay) = app.get_webview_window("overlay") {
+                    let _ = overlay.set_ignore_cursor_events(true);
+                    if let Ok(hwnd) = overlay.hwnd() {
+                        crate::winapi::set_window_excluded_from_capture(hwnd.0 as isize);
+                    }
+                    let bounds = crate::winlist::win32::primary_bounds();
+                    let _ = overlay.set_position(PhysicalPosition::new(
+                        bounds[0] as i32,
+                        bounds[1] as i32,
+                    ));
+                    let _ = overlay.set_size(PhysicalSize::new(
+                        bounds[2] as u32,
+                        bounds[3] as u32,
+                    ));
+                }
+            }
             // TODO(sprint-0):
             // - load config.toml into state (config::Config::load);
             // - register global shortcuts via tauri-plugin-global-shortcut
@@ -63,6 +86,7 @@ pub fn run() {
             // - start the brain when config.brain.auto_start and nothing listens;
             // - tray menu: Open / Settings / History / Doctor / Quit.
             log::info!("freefall-win-gui started");
+            let _ = app;
             Ok(())
         })
         .run(tauri::generate_context!())

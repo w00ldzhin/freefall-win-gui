@@ -380,7 +380,7 @@ pub struct ErrorEvent {
 /// One element of the target app (schema `AXElement`). Secure (password)
 /// fields and everything under them are never listed; `enabled` is only
 /// present when meaningful (false = disabled).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AxElement {
     /// 1-based number in the table.
     #[serde(skip_serializing_if = "Option::is_none")]

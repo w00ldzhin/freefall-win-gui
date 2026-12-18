@@ -91,6 +91,20 @@ impl Drop for ComGuard {
     }
 }
 
+/// Keep a window out of every screen capture (the overlay's markers stay
+/// invisible to the model). WDA_EXCLUDEFROMCAPTURE = 0x11, Windows 10 2004+;
+/// an older system refuses it and the call fails — harmless.
+#[cfg(target_os = "windows")]
+pub fn set_window_excluded_from_capture(hwnd_raw: isize) -> bool {
+    use std::ffi::c_void;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+    };
+    let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut c_void);
+    // SAFETY: the handle comes from a live window; the call only sets affinity.
+    unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

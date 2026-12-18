@@ -167,6 +167,101 @@ pub fn capture_unavailable(session: Option<u32>, supported: Result<bool, String>
     }
 }
 
+// ── Private-mode composite (ported from upstream frame.rs) ─────────────────
+
+/// One captured window of the target: its pixels and where they sit
+/// (global pixels, top-left), and the parts of it the plan keeps.
+pub struct Layer<'a> {
+    pub image: &'a Bgra,
+    pub origin: [f64; 2],
+    pub keep: [f64; 4],
+}
+
+fn clamp_rect(r: [f64; 4], w: u32, h: u32) -> Option<[u32; 4]> {
+    let x0 = r[0].floor().max(0.0) as i64;
+    let y0 = r[1].floor().max(0.0) as i64;
+    let x1 = ((r[0] + r[2]).ceil() as i64).min(w as i64);
+    let y1 = ((r[1] + r[3]).ceil() as i64).min(h as i64);
+    (x1 > x0 && y1 > y0).then_some([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
+}
+
+/// The part of `src` (whose top-left pixel is at global `origin`) inside
+/// `region` (global pixels).
+pub fn crop(src: &Bgra, origin: [f64; 2], region: [f64; 4]) -> Result<Bgra, String> {
+    let local = [region[0] - origin[0], region[1] - origin[1], region[2], region[3]];
+    let [x, y, w, h] =
+        clamp_rect(local, src.width, src.height).ok_or("capture: region outside the display")?;
+    let mut data = Vec::with_capacity(w as usize * h as usize * 4);
+    for row in y..y + h {
+        let start = (row as usize * src.width as usize + x as usize) * 4;
+        data.extend_from_slice(&src.data[start..start + w as usize * 4]);
+    }
+    Ok(Bgra {
+        width: w,
+        height: h,
+        data,
+    })
+}
+
+/// Private mode: a black frame of `region`, with each layer's own pixels
+/// painted inside its `keep` rect, bottom layer first. Pixels from anything
+/// but these per-window captures never enter it.
+pub fn composite(region: [f64; 4], layers: &[Layer]) -> Bgra {
+    let w = region[2].round().max(1.0) as u32;
+    let h = region[3].round().max(1.0) as u32;
+    let mut out = Bgra::black(w, h);
+    for l in layers {
+        let local = [l.keep[0] - region[0], l.keep[1] - region[1], l.keep[2], l.keep[3]];
+        let Some([x, y, kw, kh]) = clamp_rect(local, w, h) else {
+            continue;
+        };
+        // Find contiguous source columns, then reuse each span across rows.
+        let src_x = |ox: u32| region[0] + ox as f64 - l.origin[0];
+        let mut ox = x;
+        while ox < x + kw {
+            let gx = src_x(ox);
+            if !(0.0..l.image.width as f64).contains(&gx) {
+                ox += 1;
+                continue;
+            }
+            let sx = gx as u32;
+            // Usually one run. With fractional origins the global-to-window
+            // calculation can repeat or skip a column at a rounding boundary.
+            let limit = (x + kw - ox).min(l.image.width - sx);
+            let len = (1..limit).find(|&i| src_x(ox + i) as u32 != sx + i).unwrap_or(limit);
+            let bytes = len as usize * 4;
+            for oy in y..y + kh {
+                let gy = region[1] + oy as f64 - l.origin[1];
+                if !(0.0..l.image.height as f64).contains(&gy) {
+                    continue;
+                }
+                let s = (gy as usize * l.image.width as usize + sx as usize) * 4;
+                let d = (oy as usize * w as usize + ox as usize) * 4;
+                let src = &l.image.data[s..s + bytes];
+                let dst = &mut out.data[d..d + bytes];
+                for (to, from) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                    to[..3].copy_from_slice(&from[..3]); // keep the frame opaque
+                }
+            }
+            ox += len;
+        }
+    }
+    out
+}
+
+/// Private-mode capture decision, fail closed (upstream rule): the bound
+/// instance gone or its pid reused stops capture for good (`stale_target`);
+/// no window of the target on screen means no frame (`no_target_app`).
+pub fn private_capture_check(binding_alive: bool, windows: usize) -> Result<(), String> {
+    if !binding_alive {
+        return Err("stale_target".into());
+    }
+    if windows == 0 {
+        return Err("no_target_app".into());
+    }
+    Ok(())
+}
+
 // ── media frame packing (protocol x-media) ─────────────────────────────────
 
 /// Binary frame header: `>BdI`, 13 bytes, big endian (same as
@@ -263,12 +358,15 @@ fn data_hash(frame: &Bgra) -> u64 {
 // ── capture loop ───────────────────────────────────────────────────────────
 
 /// One captured screen: the fitted pixels (for the gate and the meta dims)
-/// and their JPEG encoding (for the binary frame).
+/// and their JPEG encoding (for the binary frame). `region` is set in
+/// Private mode (the global rect the frame shows) and travels in
+/// `media.frame.meta.region`.
 pub struct CapturedScreen {
     pub bgra: Bgra,
     pub jpeg: Vec<u8>,
     pub display: u32,
     pub scale: f64,
+    pub region: Option<[f64; 4]>,
 }
 
 /// A screen the pipeline can grab from. `Ok(None)`: nothing new since the
@@ -286,8 +384,9 @@ pub struct SentFrame {
 
 /// One tick of the capture loop: grab → gate → pack. Advances `seq` only
 /// for frames actually sent. `clock` is the session start instant; `ts` is
-/// its elapsed seconds (the client clock the protocol asks for).
-pub fn capture_tick<S: ScreenSource>(
+/// its elapsed seconds (the client clock the protocol asks for). `?Sized`
+/// lets the thread pass a `Box<dyn ScreenSource>`.
+pub fn capture_tick<S: ScreenSource + ?Sized>(
     source: &mut S,
     gate: &mut FrameGate,
     seq: &mut u32,
@@ -299,7 +398,7 @@ pub fn capture_tick<S: ScreenSource>(
                 return Ok(None);
             }
             let ts = clock.elapsed().as_secs_f64();
-            let meta = frame_meta_envelope(
+            let mut meta = frame_meta_envelope(
                 *seq,
                 ts,
                 screen.bgra.width,
@@ -308,6 +407,11 @@ pub fn capture_tick<S: ScreenSource>(
                 screen.scale,
                 ts,
             );
+            // Private mode: the global rect the frame shows travels in the
+            // meta (protocol FrameMeta.region).
+            if let Some(region) = screen.region {
+                meta.data["region"] = serde_json::json!(region);
+            }
             let binary = pack_screen_frame(*seq, ts, &screen.jpeg);
             *seq = seq.wrapping_add(1);
             Ok(Some(SentFrame { meta, binary }))
@@ -320,7 +424,12 @@ pub fn capture_tick<S: ScreenSource>(
 
 #[cfg(target_os = "windows")]
 mod win_backend {
-    use super::{capture_unavailable, fit, has_pixels, to_bgr24, Bgra, CapturedScreen, MAX_EDGE};
+    use super::{
+        capture_unavailable, composite, fit, has_pixels, private_capture_check, to_bgr24, Bgra,
+        CapturedScreen, Layer, MAX_EDGE,
+    };
+    use crate::winlist::TargetBinding;
+    use std::collections::HashMap;
     use std::mem::ManuallyDrop;
     use std::time::{Duration, Instant};
     use windows::core::{BOOL, GUID, Interface, PWSTR, w};
@@ -537,6 +646,12 @@ mod win_backend {
                 return Ok(None);
             }
             Ok(self.last.clone())
+        }
+
+        /// The last known pixels (None before the first frame): the Private
+        /// compositor reuses them for windows that did not change.
+        fn current(&self) -> Option<&Bgra> {
+            self.last.as_ref()
         }
     }
 
@@ -758,6 +873,7 @@ mod win_backend {
                         jpeg,
                         display: self.display,
                         scale: 1.0, // per-monitor DPI v2: physical pixels
+                        region: None, // full screen: no private region
                     }))
                 }
                 None => Ok(None),
@@ -765,22 +881,153 @@ mod win_backend {
         }
     }
 
+    /// The union of window rects `[left, top, width, height]` (global
+    /// physical pixels): what the Private frame shows.
+    fn union_rects(rects: &[[f64; 4]]) -> [f64; 4] {
+        let mut left = f64::MAX;
+        let mut top = f64::MAX;
+        let mut right = f64::MIN;
+        let mut bottom = f64::MIN;
+        for r in rects {
+            left = left.min(r[0]);
+            top = top.min(r[1]);
+            right = right.max(r[0] + r[2]);
+            bottom = bottom.max(r[1] + r[3]);
+        }
+        [left, top, right - left, bottom - top]
+    }
+
+    /// Private mode: one capture item per top-level window of the bound
+    /// target, composited on black (upstream `WinCapture` private branch).
+    /// Pixels from anything but these per-window captures never enter the
+    /// frame. Fail closed on every tick: the instance gone or its pid reused
+    /// ends the capture (`stale_target`); no window on screen means no frame
+    /// (`no_target_app`).
+    pub struct WinPrivateCapturer {
+        d3d: D3d,
+        jpeg: Jpeg,
+        binding: TargetBinding,
+        /// Open per-window streams, keyed by HWND as an integer.
+        streams: HashMap<isize, Stream>,
+    }
+
+    impl WinPrivateCapturer {
+        pub fn new(binding: TargetBinding) -> Result<Self, String> {
+            // The instance must still be the bound one.
+            if crate::winlist::win32::start_time(binding.pid) != Some(binding.start_time) {
+                return Err("stale_target".into());
+            }
+            let windows = crate::winlist::win32::windows();
+            let order = crate::winlist::paint_order(&windows, binding);
+            if order.is_empty() {
+                return Err("no_target_app".into());
+            }
+            Ok(Self {
+                d3d: D3d::new()?,
+                jpeg: Jpeg::new()?,
+                binding,
+                streams: HashMap::new(),
+            })
+        }
+
+        fn window_stream(&mut self, hwnd: isize) -> Result<(), String> {
+            if self.streams.contains_key(&hwnd) {
+                return Ok(());
+            }
+            // SAFETY: a top-level window handle of the bound target —
+            // paint_order only lists the target's own windows.
+            let item: GraphicsCaptureItem = unsafe {
+                windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+                    .map_err(err("interop"))?
+                    .CreateForWindow(crate::winlist::win32::hwnd(hwnd))
+            }
+            .map_err(err("window item"))?;
+            self.streams
+                .insert(hwnd, Stream::open(&self.d3d, item)?);
+            Ok(())
+        }
+    }
+
+    impl ScreenSource for WinPrivateCapturer {
+        fn grab(&mut self) -> Result<Option<CapturedScreen>, String> {
+            // Fail closed on every tick (upstream: a reused pid or a gone
+            // window stops capture for good).
+            let alive = crate::winlist::win32::start_time(self.binding.pid)
+                == Some(self.binding.start_time);
+            let windows = crate::winlist::win32::windows();
+            let order = crate::winlist::paint_order(&windows, self.binding);
+            private_capture_check(alive, order.len())?;
+
+            // Windows that are gone lose their streams; the rest stay open.
+            let live: Vec<isize> = order.iter().map(|(h, _)| *h).collect();
+            self.streams.retain(|hwnd, _| live.contains(hwnd));
+
+            let mut any_new = false;
+            let mut images: Vec<(Bgra, [f64; 4])> = Vec::new();
+            for (hwnd, rect) in &order {
+                self.window_stream(*hwnd)?;
+                let stream = self.streams.get_mut(hwnd).expect("stream opened above");
+                if stream.latest_new(&self.d3d)?.is_some() {
+                    any_new = true;
+                }
+                if let Some(img) = stream.current() {
+                    // paint_order rects are already [f64; 4] (global points =
+                    // physical pixels on per-monitor DPI v2).
+                    images.push((
+                        img.clone(),
+                        [rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]],
+                    ));
+                }
+            }
+            if !any_new || images.is_empty() {
+                return Ok(None);
+            }
+
+            let rects: Vec<[f64; 4]> = images.iter().map(|(_, r)| *r).collect();
+            let region = union_rects(&rects);
+            let layers: Vec<Layer> = images
+                .iter()
+                .map(|(image, rect)| Layer {
+                    image,
+                    origin: [rect[0], rect[1]],
+                    keep: *rect,
+                })
+                .collect();
+            let composed = composite(region, &layers);
+            let fitted = fit(composed, MAX_EDGE);
+            let jpeg = self.jpeg.encode(&fitted)?;
+            Ok(Some(CapturedScreen {
+                bgra: fitted,
+                jpeg,
+                display: 1,
+                scale: 1.0,
+                region: Some(region),
+            }))
+        }
+    }
 }
 
 /// Run the capture loop on a dedicated std::thread (WGC/D3D11 objects are
 /// not Send; upstream runs capture on its own thread too). COM + DPI are
-/// initialized on this thread first (upstream win::init). Ends when the
-/// receiver is dropped (session closed), `shutdown` is set, or capture fails.
+/// initialized on this thread first (upstream win::init). `private` binds
+/// the capture to one app instance (only its windows, composited on black;
+/// fail-closed: a gone window or a reused pid ends the thread). Ends when
+/// the receiver is dropped (session closed), `shutdown` is set, or capture
+/// fails.
 #[cfg(target_os = "windows")]
 pub fn run_capture_thread(
     out: tokio::sync::mpsc::UnboundedSender<SentFrame>,
     interval: std::time::Duration,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    private: Option<crate::winlist::TargetBinding>,
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;
 
     crate::winapi::init()?;
-    let mut capturer = win_backend::WinScreenCapturer::new_primary()?;
+    let mut capturer: Box<dyn ScreenSource> = match private {
+        Some(binding) => Box::new(win_backend::WinPrivateCapturer::new(binding)?),
+        None => Box::new(win_backend::WinScreenCapturer::new_primary()?),
+    };
     let mut gate = FrameGate::new();
     let mut seq = 0u32;
     let clock = Instant::now();
@@ -788,7 +1035,7 @@ pub fn run_capture_thread(
         if shutdown.load(Ordering::Relaxed) {
             return Ok(());
         }
-        match capture_tick(&mut capturer, &mut gate, &mut seq, clock) {
+        match capture_tick(&mut *capturer, &mut gate, &mut seq, clock) {
             Ok(Some(frame)) => {
                 // The receiver is gone: the session is closed.
                 if out.send(frame).is_err() {
@@ -831,6 +1078,7 @@ mod tests {
             jpeg: vec![0xFF, v],
             display: 1,
             scale: 1.0,
+            region: None,
         }
     }
 
@@ -1130,5 +1378,194 @@ mod tests {
         let mut seq = 0u32;
         let err = capture_tick(&mut Failing, &mut gate, &mut seq, Instant::now()).unwrap_err();
         assert!(err.contains("device lost"), "{err}");
+    }
+
+    // ── private-mode composite (ported from upstream frame.rs tests) ───────
+
+    #[test]
+    fn composite_holds_only_the_target_windows_on_black() {
+        let red = solid(4, 4, [0, 0, 255]);
+        let blue = solid(4, 4, [255, 0, 0]);
+        // Region 10x6 at (100, 100). Red window at (101, 101), blue at (104, 102) on top of it.
+        let layers = [
+            Layer {
+                image: &red,
+                origin: [101.0, 101.0],
+                keep: [101.0, 101.0, 4.0, 4.0],
+            },
+            Layer {
+                image: &blue,
+                origin: [104.0, 102.0],
+                keep: [104.0, 102.0, 4.0, 4.0],
+            },
+        ];
+        let out = composite([100.0, 100.0, 10.0, 6.0], &layers);
+        let at = |x: usize, y: usize| out.data[(y * 10 + x) * 4..(y * 10 + x) * 4 + 3].to_vec();
+        assert_eq!((out.width, out.height), (10, 6));
+        assert_eq!(at(0, 0), vec![0, 0, 0], "padding is black");
+        assert_eq!(at(1, 1), vec![0, 0, 255]);
+        assert_eq!(at(4, 2), vec![255, 0, 0], "upper window wins");
+        assert_eq!(at(9, 0), vec![0, 0, 0]);
+        // A keep rect larger than the capture: the uncaptured part stays black.
+        let small = solid(1, 1, [9, 9, 9]);
+        let out = composite(
+            [0.0, 0.0, 3.0, 1.0],
+            &[Layer {
+                image: &small,
+                origin: [0.0, 0.0],
+                keep: [0.0, 0.0, 3.0, 1.0],
+            }],
+        );
+        assert_eq!(&out.data[..3], &[9, 9, 9]);
+        assert_eq!(&out.data[4..7], &[0, 0, 0]);
+    }
+
+    #[test]
+    fn composite_keeps_lower_pixels_outside_the_upper_capture() {
+        let region = [-3.0, -1.0, 5.0, 3.0];
+        let lower = solid(5, 3, [9, 7, 8]);
+        let mut upper = solid(3, 2, [0, 7, 8]);
+        for (i, pixel) in upper.data.chunks_exact_mut(4).enumerate() {
+            pixel[0] = i as u8 + 1;
+            pixel[3] = 0;
+        }
+        // The upper window's keep rect is larger than its captured pixels.
+        let layers = [
+            Layer {
+                image: &lower,
+                origin: [-3.0, -1.0],
+                keep: region,
+            },
+            Layer {
+                image: &upper,
+                origin: [-2.0, -1.0],
+                keep: region,
+            },
+        ];
+        let out = composite(region, &layers);
+        let expected = [9, 1, 2, 3, 9, 9, 4, 5, 6, 9, 9, 9, 9, 9, 9];
+        let pixels: Vec<_> = expected.into_iter().flat_map(|blue| [blue, 7, 8, 255]).collect();
+        assert_eq!(out.data, pixels);
+    }
+
+    #[test]
+    fn composite_keeps_the_pixel_mapping_at_fractional_origins() {
+        let mut image = solid(7, 1, [0, 0, 0]);
+        for (i, pixel) in image.data.chunks_exact_mut(4).enumerate() {
+            pixel[0] = i as u8 + 1;
+        }
+        let layer = Layer {
+            image: &image,
+            origin: [0.1, 0.0],
+            keep: [1.1, 0.0, 5.0, 1.0],
+        };
+        // At x=4, (0.1 + 4) - 0.1 rounds just below 4, repeating column 3.
+        let out = composite([0.1, 0.0, 7.0, 1.0], &[layer]);
+        let blue: Vec<_> = out.data.chunks_exact(4).map(|p| p[0]).collect();
+        assert_eq!(blue, [0, 2, 3, 4, 4, 6, 0]);
+    }
+
+    /// The per-pixel compositor `composite` replaced: one window lookup per
+    /// pixel. The column runs must give the same bytes.
+    fn composite_per_pixel(region: [f64; 4], layers: &[Layer]) -> Bgra {
+        let w = region[2].round().max(1.0) as u32;
+        let h = region[3].round().max(1.0) as u32;
+        let mut out = Bgra::black(w, h);
+        for l in layers {
+            let local = [l.keep[0] - region[0], l.keep[1] - region[1], l.keep[2], l.keep[3]];
+            let Some([x, y, kw, kh]) = super::clamp_rect(local, w, h) else {
+                continue;
+            };
+            for oy in y..y + kh {
+                for ox in x..x + kw {
+                    let gx = region[0] + ox as f64 - l.origin[0];
+                    let gy = region[1] + oy as f64 - l.origin[1];
+                    if gx < 0.0 || gy < 0.0 || gx >= l.image.width as f64 || gy >= l.image.height as f64 {
+                        continue;
+                    }
+                    let src = l.image.px(gx as u32, gy as u32);
+                    let i = (oy as usize * w as usize + ox as usize) * 4;
+                    out.data[i..i + 3].copy_from_slice(&src[..3]);
+                }
+            }
+        }
+        out
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        /// A whole number in [-span, span] plus a fraction. Region and
+        /// origins share these fractions, so global-to-window positions land
+        /// just below or above whole columns as often as they do on screen.
+        fn coord(&mut self, span: u64) -> f64 {
+            const FRACTIONS: [f64; 8] = [0.0, 0.0, 0.1, 0.2, 0.25, 0.3, 0.7, 0.9];
+            let whole = (self.next() % (2 * span + 1)) as f64 - span as f64;
+            whole + FRACTIONS[(self.next() % 8) as usize]
+        }
+    }
+
+    #[test]
+    fn composite_matches_the_per_pixel_mapping_on_random_layouts() {
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..2_000 {
+            let region = [
+                r.coord(50),
+                r.coord(50),
+                r.coord(30).abs() + 1.0,
+                r.coord(20).abs() + 1.0,
+            ];
+            let images: Vec<Bgra> = (0..1 + r.next() % 3)
+                .map(|_| {
+                    let (w, h) = (1 + r.next() % 40, 1 + r.next() % 30);
+                    let data = (0..w * h * 4).map(|_| r.next() as u8).collect();
+                    Bgra {
+                        width: w as u32,
+                        height: h as u32,
+                        data,
+                    }
+                })
+                .collect();
+            let layers: Vec<Layer> = images
+                .iter()
+                .map(|image| Layer {
+                    image,
+                    origin: [r.coord(60), r.coord(60)],
+                    keep: [r.coord(60), r.coord(60), r.coord(45).abs(), r.coord(45).abs()],
+                })
+                .collect();
+            assert_eq!(
+                composite(region, &layers).data,
+                composite_per_pixel(region, &layers).data,
+                "region {region:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn crop_takes_the_region_from_a_display_with_an_origin() {
+        let mut d = solid(4, 2, [0, 0, 0]);
+        let (x, y, width) = (3, 1, 4);
+        d.data[(y * width + x) * 4] = 77; // pixel (3, 1)
+        let c = crop(&d, [-4.0, 0.0], [-1.0, 1.0, 1.0, 1.0]).unwrap();
+        assert_eq!((c.width, c.height, c.data[0]), (1, 1, 77));
+        assert!(crop(&d, [0.0, 0.0], [10.0, 10.0, 5.0, 5.0]).is_err());
+    }
+
+    #[test]
+    fn private_capture_fails_closed() {
+        // The bound instance alive and its windows on screen: capture runs.
+        assert!(private_capture_check(true, 2).is_ok());
+        // The pid is gone or reused: stop for good with stale_target.
+        assert_eq!(private_capture_check(false, 3).unwrap_err(), "stale_target");
+        // Alive but no window of the target: no frame, no_target_app.
+        assert_eq!(private_capture_check(true, 0).unwrap_err(), "no_target_app");
     }
 }

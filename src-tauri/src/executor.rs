@@ -19,7 +19,8 @@
 //! - guide never acts: the client itself refuses every input-posting line;
 //! - a resting label (`Listening`, `Paused`) drops the pending queue.
 
-use crate::protocol::{CommandResult, WireCommand};
+use crate::protocol::{AxElement, CommandResult, WireCommand};
+use crate::uia::AxAction;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -494,6 +495,180 @@ fn execute_one(
     )
 }
 
+// ── background element execution (Sprint 2.2) ──────────────────────────────
+
+/// One element table the client sent the brain: its id, the frame it was
+/// read from, and its elements. Element references `{table, n}` resolve
+/// against the stored tables (upstream `run_element`).
+#[derive(Debug, Clone)]
+pub struct TableEntry {
+    pub id: String,
+    pub frame_seq: u32,
+    pub elements: Vec<AxElement>,
+}
+
+/// How many tables stay resolvable (upstream KEEP_TABLES).
+pub const KEEP_TABLES: usize = 8;
+
+/// The tables the client knows.
+#[derive(Debug, Default)]
+pub struct TableStore {
+    tables: VecDeque<TableEntry>,
+}
+
+impl TableStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a table, dropping the oldest beyond KEEP_TABLES.
+    pub fn record(&mut self, id: String, frame_seq: u32, elements: Vec<AxElement>) {
+        self.tables
+            .push_back(TableEntry { id, frame_seq, elements });
+        while self.tables.len() > KEEP_TABLES {
+            self.tables.pop_front();
+        }
+    }
+
+    /// The table with this id.
+    pub fn get(&self, id: &str) -> Option<&TableEntry> {
+        self.tables.iter().find(|t| t.id == id)
+    }
+
+    /// The newest table.
+    pub fn current(&self) -> Option<&TableEntry> {
+        self.tables.back()
+    }
+
+    pub fn len(&self) -> usize {
+        self.tables.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tables.is_empty()
+    }
+}
+
+/// Resolve an element reference `{table, n}` against the stored tables
+/// (ported from upstream `run_element`): the table or the element gone, or
+/// the command planned against a different frame than the table's, is
+/// `stale_target`; a line number differing from the table reference is
+/// `bad_command`.
+pub fn resolve_element(store: &TableStore, cmd: &WireCommand, n: u32) -> Result<AxElement, String> {
+    let r = cmd
+        .element
+        .as_ref()
+        .ok_or("bad_command: element line without a table")?;
+    if r.n != n {
+        return Err("bad_command: element id differs from the table reference".into());
+    }
+    let entry = store.get(&r.table).ok_or("stale_target")?;
+    // The command must have been planned against the frame the table came
+    // from: a different frame_seq means a stale element reference.
+    if let Some(seq) = cmd.frame_seq.or(cmd.seq) {
+        if seq != entry.frame_seq {
+            return Err("stale_target".into());
+        }
+    }
+    entry
+        .elements
+        .iter()
+        .find(|e| e.n == Some(n))
+        .cloned()
+        .ok_or("stale_target".into())
+}
+
+/// The action an element line asks for.
+pub fn element_action(line: &Line) -> Option<AxAction> {
+    match line {
+        Line::PressElement { .. } => Some(AxAction::Press),
+        Line::FocusElement { .. } => Some(AxAction::Focus),
+        Line::TypeElement { text, .. } => Some(AxAction::Insert(text.clone())),
+        _ => None,
+    }
+}
+
+/// A disabled element takes Focus only (upstream `run_element`).
+pub fn check_enabled(el: &AxElement, action: &AxAction) -> Result<(), String> {
+    if el.enabled == Some(false) && !matches!(action, AxAction::Focus) {
+        return Err("element_disabled".into());
+    }
+    Ok(())
+}
+
+/// What a Background-mode command steps to.
+// The variants differ in size (AxElement vs a &str), but the enum is created
+// and consumed immediately per command — never stored — so boxing the
+// payload would add allocation for no gain.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackgroundStep {
+    /// Ack with this `observed.via` (no-input lines ack "noop"; a release
+    /// acks "hid-events" — nothing is held in this client).
+    Noop(&'static str),
+    /// ok:false with this reason.
+    Refuse(String),
+    /// Act on the element through UIA patterns (never the pointer).
+    Act { element: AxElement, action: AxAction },
+}
+
+/// Classify one command for Background mode: the mode gate first (upstream
+/// `check_mode`), then noop / element act / honest refusals. Raw coordinate
+/// input needs the message-posting backend (`background.rs` upstream), which
+/// this client does not have yet; apps cannot be opened yet either.
+pub fn plan_background(
+    cmd: &WireCommand,
+    store: &TableStore,
+    bound: bool,
+) -> Result<BackgroundStep, String> {
+    let line = match parse(&cmd.line) {
+        Ok(line) => line,
+        Err(_) => return Ok(BackgroundStep::Refuse("bad_command".into())),
+    };
+    // No-input lines ack as noop before the gate (upstream order).
+    if !line.posts_input() {
+        return Ok(BackgroundStep::Noop("noop"));
+    }
+    // The mode gate: the command mode must match the session, and acting
+    // needs the bound target.
+    let cmd_mode = cmd.mode.as_deref().and_then(Mode::parse);
+    if let Err(reason) = check_mode(Mode::Background, cmd_mode, false, bound) {
+        return Ok(BackgroundStep::Refuse(reason));
+    }
+    match &line {
+        Line::PressElement { n } | Line::TypeElement { n, .. } | Line::FocusElement { n } => {
+            let n = *n;
+            let element = match resolve_element(store, cmd, n) {
+                Ok(element) => element,
+                Err(reason) => return Ok(BackgroundStep::Refuse(reason)),
+            };
+            let action = match element_action(&line) {
+                Some(action) => action,
+                None => {
+                    return Ok(BackgroundStep::Refuse(
+                        "bad_command: not an element line".to_string(),
+                    ))
+                }
+            };
+            if let Err(reason) = check_enabled(&element, &action) {
+                return Ok(BackgroundStep::Refuse(reason));
+            }
+            Ok(BackgroundStep::Act { element, action })
+        }
+        // Nothing is held in this client: a release acks with an empty list.
+        Line::Release { key } if key == "all" => Ok(BackgroundStep::Noop("hid-events")),
+        Line::Open { .. } => Ok(BackgroundStep::Refuse(
+            "bad_command: this client cannot open apps or folders yet".to_string(),
+        )),
+        // Raw coordinate input needs the message-posting backend, which this
+        // client does not have yet; say so instead of pretending.
+        _ => Ok(BackgroundStep::Refuse(
+            "background: raw coordinate input is not implemented yet; element commands (#N) work"
+                .to_string(),
+        )),
+    }
+}
+
 // ── pending queue (resting-label reset) ────────────────────────────────────
 
 /// Commands received but not yet executed. A resting label
@@ -913,6 +1088,202 @@ mod tests {
         assert!(!is_resting_label("Waiting for you"));
         assert!(!is_resting_label("Idle"));
         assert!(!is_resting_label(""));
+    }
+
+    // ── background element execution (Sprint 2.2) ──────────────────────────
+
+    fn element_cmd(cmd_id: &str, line: &str, table: &str, n: u32, frame_seq: Option<u32>) -> WireCommand {
+        WireCommand {
+            cmd_id: cmd_id.to_string(),
+            line: line.to_string(),
+            seq: None,
+            frame_seq,
+            mode: None,
+            target: None,
+            element: Some(crate::protocol::ElementRef {
+                table: table.to_string(),
+                n,
+            }),
+            ax_only: None,
+            image: None,
+        }
+    }
+
+    fn ax_el(n: u32, role: &str, enabled: Option<bool>) -> AxElement {
+        AxElement {
+            n: Some(n),
+            role: role.to_string(),
+            enabled,
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 10,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn table_store_records_and_caps() {
+        let mut store = TableStore::new();
+        assert!(store.is_empty());
+        for i in 0..10 {
+            store.record(format!("t{i}"), i, vec![ax_el(1, "button", None)]);
+        }
+        assert!(store.len() <= KEEP_TABLES, "old tables dropped: {}", store.len());
+        assert_eq!(store.current().unwrap().id, "t9", "the newest table");
+        assert!(store.get("t0").is_none(), "the oldest is gone");
+        assert!(store.get("t9").is_some());
+    }
+
+    #[test]
+    fn resolve_element_finds_known_entries() {
+        let mut store = TableStore::new();
+        store.record(
+            "t1".to_string(),
+            17,
+            vec![ax_el(1, "field", None), ax_el(2, "button", None)],
+        );
+        let cmd = element_cmd("0001", "press #2", "t1", 2, Some(17));
+        let el = resolve_element(&store, &cmd, 2).unwrap();
+        assert_eq!(el.n, Some(2));
+        assert_eq!(el.role, "button");
+    }
+
+    #[test]
+    fn resolve_element_refuses_unknown_table_and_number() {
+        let mut store = TableStore::new();
+        store.record("t1".to_string(), 17, vec![ax_el(1, "button", None)]);
+        let unknown_table = element_cmd("0001", "press #1", "t9", 1, Some(17));
+        assert_eq!(
+            resolve_element(&store, &unknown_table, 1).unwrap_err(),
+            "stale_target"
+        );
+        let unknown_n = element_cmd("0002", "press #5", "t1", 5, Some(17));
+        assert_eq!(
+            resolve_element(&store, &unknown_n, 5).unwrap_err(),
+            "stale_target"
+        );
+    }
+
+    #[test]
+    fn resolve_element_refuses_frame_seq_mismatch() {
+        let mut store = TableStore::new();
+        store.record("t1".to_string(), 17, vec![ax_el(1, "button", None)]);
+        let stale = element_cmd("0001", "press #1", "t1", 1, Some(20));
+        assert_eq!(
+            resolve_element(&store, &stale, 1).unwrap_err(),
+            "stale_target",
+            "planned against a different frame than the table's"
+        );
+        let no_seq = element_cmd("0002", "press #1", "t1", 1, None);
+        assert!(
+            resolve_element(&store, &no_seq, 1).is_ok(),
+            "an absent frame_seq is accepted"
+        );
+    }
+
+    #[test]
+    fn resolve_element_refuses_n_mismatch() {
+        let mut store = TableStore::new();
+        store.record(
+            "t1".to_string(),
+            17,
+            vec![ax_el(1, "button", None), ax_el(2, "button", None)],
+        );
+        // The line says #3, the table reference says n=2.
+        let cmd = element_cmd("0001", "press #3", "t1", 2, Some(17));
+        let err = resolve_element(&store, &cmd, 3).unwrap_err();
+        assert!(err.contains("bad_command"), "{err}");
+    }
+
+    #[test]
+    fn check_enabled_refuses_disabled_unless_focus() {
+        let disabled = ax_el(1, "button", Some(false));
+        assert!(check_enabled(&disabled, &AxAction::Press).is_err());
+        assert!(check_enabled(&disabled, &AxAction::Insert("x".into())).is_err());
+        assert!(check_enabled(&disabled, &AxAction::Focus).is_ok());
+        let enabled = ax_el(1, "button", None);
+        assert!(check_enabled(&enabled, &AxAction::Press).is_ok());
+        assert!(check_enabled(&enabled, &AxAction::Insert("x".into())).is_ok());
+    }
+
+    #[test]
+    fn element_action_maps_lines() {
+        assert_eq!(element_action(&parse("press #2").unwrap()), Some(AxAction::Press));
+        assert_eq!(element_action(&parse("click #2").unwrap()), Some(AxAction::Press));
+        assert_eq!(element_action(&parse("focus #2").unwrap()), Some(AxAction::Focus));
+        assert_eq!(
+            element_action(&parse(r#"type #2 "hi""#).unwrap()),
+            Some(AxAction::Insert("hi".to_string()))
+        );
+        assert_eq!(element_action(&parse("click 1 2").unwrap()), None);
+        assert_eq!(element_action(&parse(r#"say "x""#).unwrap()), None);
+    }
+
+    #[test]
+    fn plan_background_classifies_lines() {
+        let mut store = TableStore::new();
+        store.record("t1".to_string(), 17, vec![ax_el(2, "button", None)]);
+
+        // No-input lines ack as noop.
+        assert_eq!(
+            plan_background(&cmd("0001", r#"say "x""#), &store, true).unwrap(),
+            BackgroundStep::Noop("noop")
+        );
+        assert_eq!(
+            plan_background(&cmd("0002", "wait 10"), &store, true).unwrap(),
+            BackgroundStep::Noop("noop")
+        );
+        // A release acks hid-events: nothing is held in this client.
+        assert_eq!(
+            plan_background(&cmd("0003", "release all"), &store, true).unwrap(),
+            BackgroundStep::Noop("hid-events")
+        );
+
+        // Raw coordinate input is refused honestly until the message backend lands.
+        match plan_background(&cmd("0004", "click 100 200"), &store, true).unwrap() {
+            BackgroundStep::Refuse(reason) => assert!(reason.contains("coordinate"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        // Opening apps is refused (no launcher yet).
+        match plan_background(&cmd("0005", r#"open "Notepad""#), &store, true).unwrap() {
+            BackgroundStep::Refuse(reason) => assert!(reason.contains("cannot open"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        // Malformed lines are bad_command.
+        match plan_background(&cmd("0006", "rm -rf /"), &store, true).unwrap() {
+            BackgroundStep::Refuse(reason) => assert_eq!(reason, "bad_command"),
+            other => panic!("{other:?}"),
+        }
+        // A command mode that does not match the session is refused.
+        let mismatch = WireCommand {
+            mode: Some("drive".to_string()),
+            ..element_cmd("0007", "press #2", "t1", 2, Some(17))
+        };
+        match plan_background(&mismatch, &store, true).unwrap() {
+            BackgroundStep::Refuse(reason) => {
+                assert!(reason.contains("mode drive in a background session"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
+        // Element lines act through UIA.
+        match plan_background(&element_cmd("0008", "press #2", "t1", 2, Some(17)), &store, true).unwrap() {
+            BackgroundStep::Act { element, action } => {
+                assert_eq!(element.n, Some(2));
+                assert_eq!(action, AxAction::Press);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Unbound session: acting lines get no_target_app.
+        match plan_background(&element_cmd("0009", "press #2", "t1", 2, Some(17)), &store, false).unwrap() {
+            BackgroundStep::Refuse(reason) => assert_eq!(reason, "no_target_app"),
+            other => panic!("{other:?}"),
+        }
+        // Unknown table: stale_target.
+        match plan_background(&element_cmd("0010", "press #2", "t9", 2, Some(17)), &store, true).unwrap() {
+            BackgroundStep::Refuse(reason) => assert_eq!(reason, "stale_target"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

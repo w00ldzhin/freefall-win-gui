@@ -16,8 +16,14 @@
 //! - verify the owner_proof from session.created before the first command;
 //! - typed handling of confirm.request in the UI (sprint 2 pill).
 
-use crate::executor::{is_resting_label, CommandQueue, Executor, Mode};
-use crate::protocol::{AxQuery, Commands, Envelope, LabelUpdated, MediaHeader, SessionCreate};
+use crate::executor::{
+    is_resting_label, plan_background, resolve_element, BackgroundStep, CommandQueue, Executor,
+    Mode, TableStore,
+};
+use crate::protocol::{
+    AxElement, AxQuery, CommandResult, Commands, Envelope, LabelUpdated, MediaHeader,
+    SessionCreate, WireCommand,
+};
 use crate::winlist::TargetBinding;
 use futures_util::{SinkExt, StreamExt};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -183,13 +189,16 @@ impl Session {
     /// objects are not Send; upstream runs capture on its own thread too)
     /// ticks the capturer; every frame that passes the FrameGate flows onto
     /// the socket as `media.frame.meta` text followed by the binary kind=1
-    /// frame, and its `(seq, width, height)` is notified on `frames` (the
-    /// router binds element tables to that frame). Calling this twice is a
-    /// no-op. Must be called from a Tokio runtime context.
+    /// frame, and its `(seq, width, height, region?)` is notified on `frames`
+    /// (the router binds element tables to that frame). `private` binds the
+    /// capture to one app instance (only its windows, composited on black,
+    /// fail-closed). Calling this twice is a no-op. Must be called from a
+    /// Tokio runtime context.
     pub async fn start_capture(
         &self,
         interval: std::time::Duration,
-        frames: mpsc::UnboundedSender<(u32, u32, u32)>,
+        frames: mpsc::UnboundedSender<(u32, u32, u32, Option<[f64; 4]>)>,
+        private: Option<TargetBinding>,
     ) -> Result<(), String> {
         let mut guard = self.capture.lock().map_err(|e| e.to_string())?;
         if guard.is_some() {
@@ -223,7 +232,13 @@ impl Session {
                         frame.meta.data["width"].as_u64().unwrap_or(0) as u32,
                         frame.meta.data["height"].as_u64().unwrap_or(0) as u32,
                     );
-                    let _ = frames.send((seq, w, h));
+                    // Private mode: the global rect the frame shows.
+                    let region: Option<[f64; 4]> = frame
+                        .meta
+                        .data
+                        .get("region")
+                        .and_then(|r| serde_json::from_value::<[f64; 4]>(r.clone()).ok());
+                    let _ = frames.send((seq, w, h, region));
                 }
             });
 
@@ -233,7 +248,7 @@ impl Session {
                 .name("freefall-capture".to_string())
                 .spawn(move || {
                     if let Err(e) =
-                        crate::capture::run_capture_thread(frame_tx, interval, task_shutdown)
+                        crate::capture::run_capture_thread(frame_tx, interval, task_shutdown, private)
                     {
                         log::warn!("capture thread stopped: {e}");
                     }
@@ -246,7 +261,7 @@ impl Session {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (interval, frames);
+            let _ = (interval, frames, private);
             return Err("screen capture is Windows-only for now (sprint 1.1)".to_string());
         }
         Ok(())
@@ -259,19 +274,157 @@ impl Session {
     }
 }
 
-/// Route brain events until the session closes (Sprint 1.2 + 2.1):
+/// Execute a batch in Background mode: element lines act through UIA
+/// patterns (never the pointer), no-input lines ack as noop, everything
+/// else is refused honestly (raw coordinate input needs the message-posting
+/// backend, which this client does not have yet).
+async fn run_background(
+    cmds: &[WireCommand],
+    store: &TableStore,
+    target: Option<&RouterTarget>,
+    last_frame: Option<(u32, u32, u32, Option<[f64; 4]>)>,
+    now: f64,
+) -> Vec<CommandResult> {
+    let mut results = Vec::with_capacity(cmds.len());
+    for cmd in cmds {
+        let step = match plan_background(cmd, store, target.is_some()) {
+            Ok(step) => step,
+            Err(e) => {
+                log::warn!("plan_background: {e}");
+                continue;
+            }
+        };
+        match step {
+            BackgroundStep::Noop(via) => results.push(CommandResult {
+                cmd_id: cmd.cmd_id.clone(),
+                ok: true,
+                at: now,
+                error: None,
+                observed: Some(serde_json::json!({ "via": via })),
+            }),
+            BackgroundStep::Refuse(reason) => results.push(CommandResult {
+                cmd_id: cmd.cmd_id.clone(),
+                ok: false,
+                at: now,
+                error: Some(reason),
+                observed: None,
+            }),
+            BackgroundStep::Act { element, action } => {
+                // The frame the element rects were read into (upstream:
+                // frames.back()): without it the rects mean nothing.
+                let Some((_, w, h, region)) = last_frame else {
+                    results.push(CommandResult {
+                        cmd_id: cmd.cmd_id.clone(),
+                        ok: false,
+                        at: now,
+                        error: Some("no_frame_mapping".to_string()),
+                        observed: None,
+                    });
+                    continue;
+                };
+                let frame = [w, h];
+                let region = region.unwrap_or_else(crate::winlist::win32::primary_bounds);
+                let binding = match target {
+                    Some(t) => t.binding,
+                    None => {
+                        results.push(CommandResult {
+                            cmd_id: cmd.cmd_id.clone(),
+                            ok: false,
+                            at: now,
+                            error: Some("no_target_app".to_string()),
+                            observed: None,
+                        });
+                        continue;
+                    }
+                };
+                let read_back = serde_json::json!({
+                    "role": element.role,
+                    "title": element.title,
+                    "label": element.label,
+                });
+                // UIA on the blocking pool: a stable thread with its own
+                // COM apartment. The pointer never moves.
+                let outcome = tauri::async_runtime::spawn_blocking(move || {
+                    let _com = crate::winapi::ComGuard::new()?;
+                    crate::uia::win32::act_element(binding, &element, action, region, frame)
+                })
+                .await;
+                results.push(match outcome {
+                    Ok(Ok(via)) => CommandResult {
+                        cmd_id: cmd.cmd_id.clone(),
+                        ok: true,
+                        at: now,
+                        error: None,
+                        observed: Some(serde_json::json!({ "via": via, "element": read_back })),
+                    },
+                    Ok(Err(e)) => CommandResult {
+                        cmd_id: cmd.cmd_id.clone(),
+                        ok: false,
+                        at: now,
+                        error: Some(e),
+                        observed: None,
+                    },
+                    Err(e) => CommandResult {
+                        cmd_id: cmd.cmd_id.clone(),
+                        ok: false,
+                        at: now,
+                        error: Some(e.to_string()),
+                        observed: None,
+                    },
+                });
+            }
+        }
+    }
+    results
+}
+
+/// Overlay click markers: a point for coordinate commands, a rect for
+/// element commands (from the stored table). Only for commands that acted.
+fn emit_overlay_clicks(app: &AppHandle, cmds: &[WireCommand], results: &[CommandResult], store: &TableStore) {
+    for cmd in cmds {
+        let acted = results
+            .iter()
+            .find(|r| r.cmd_id == cmd.cmd_id)
+            .map(|r| r.ok)
+            .unwrap_or(false);
+        if !acted {
+            continue;
+        }
+        if let Some(t) = &cmd.target {
+            let _ = app.emit(
+                "agent:click",
+                serde_json::json!({ "cmd_id": cmd.cmd_id, "x": t.x, "y": t.y, "w": null, "h": null }),
+            );
+        }
+        if let Some(r) = &cmd.element {
+            if let Ok(el) = resolve_element(store, cmd, r.n) {
+                let _ = app.emit(
+                    "agent:click",
+                    serde_json::json!({
+                        "cmd_id": cmd.cmd_id,
+                        "x": el.x, "y": el.y, "w": el.w, "h": el.h,
+                    }),
+                );
+            }
+        }
+    }
+}
+
+/// Route brain events until the session closes (Sprint 1.2 + 2.1 + 2.2):
 ///
-/// - `computer.commands` → pending queue → executor → `computer.command.results`
-///   back to the brain, and the planned steps + results to the UI;
+/// - `computer.commands` → pending queue → dry-run executor or Background
+///   UIA act → `computer.command.results` back to the brain, planned steps
+///   + results + overlay click markers to the UI;
 /// - `computer.label.updated` with a resting label (`Listening`/`Paused`) →
 ///   drop the pending queue (protocol: a client drops its pending commands
 ///   and releases held input on it);
+/// - `computer.safety.started`/`finished` → the overlay's aiming indicator;
 /// - `ax.query` → the element table of the bound target (or the frontmost
 ///   app without one) → `ax.result`;
-/// - every captured frame of a bound target → a fresh `ax.elements` table
-///   (throttled to one per second) bound to that frame's `seq`, plus
-///   `client.state` with `frontmost_app` (the target's name only when it is
-///   frontmost) and the pointer;
+/// - every captured frame of a bound target → an `ax.elements` table
+///   (throttled to one per second, `unchanged` when identical) bound to that
+///   frame's `seq`, plus `client.state` with `frontmost_app` (the target's
+///   name only when it is frontmost) and the pointer;
 /// - `task.updated`, `say`, `error`, `confirm.request`, `session.created` →
 ///   straight to the UI.
 ///
@@ -282,14 +435,20 @@ pub fn spawn_event_router(
     mut session: Session,
     mode: Mode,
     target: Option<RouterTarget>,
-    mut frames: mpsc::UnboundedReceiver<(u32, u32, u32)>,
+    mut frames: mpsc::UnboundedReceiver<(u32, u32, u32, Option<[f64; 4]>)>,
 ) {
     let executor = Executor;
     let mut queue = CommandQueue::new();
     let clock = std::time::Instant::now();
-    let mut last_frame: Option<(u32, u32, u32)> = None;
+    let mut last_frame: Option<(u32, u32, u32, Option<[f64; 4]>)> = None;
     let mut last_table_built: Option<std::time::Instant> = None;
-    let mut table_seq: u32 = 0;
+    let mut table_serial: u32 = 0;
+    let mut table_store = TableStore::new();
+    // The last table sent, for the unchanged flag (upstream send_table).
+    let mut last_table: Option<(Vec<AxElement>, [u32; 2], String)> = None;
+    // The capture pipeline ended (fail-closed private mode, or the session
+    // closed): keep routing events, stop frame tracking.
+    let mut frames_active = true;
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -307,10 +466,13 @@ pub fn spawn_event_router(
                             queue.push_batch(batch.cmds);
                             let cmds = queue.drain();
                             let now = clock.elapsed().as_secs_f64();
-                            // Sprint 1.2: dry-run and guide only; nothing is
-                            // bound for execution yet and there is no drive
-                            // consent.
-                            let results = executor.execute_batch(&cmds, mode, now, false, false);
+                            let results = if mode == Mode::Background {
+                                run_background(&cmds, &table_store, target.as_ref(), last_frame, now)
+                                    .await
+                            } else {
+                                // dry-run and guide: plan, post nothing.
+                                executor.execute_batch(&cmds, mode, now, false, false)
+                            };
                             let payload = serde_json::json!({ "results": results });
                             if session.handle().send_envelope(&Envelope::client(
                                 "computer.command.results",
@@ -320,9 +482,11 @@ pub fn spawn_event_router(
                                 log::info!("results send failed: session closed");
                                 break;
                             }
-                            // UI: the planned steps, then their results.
+                            // UI: the planned steps, their results, and the
+                            // overlay click markers.
                             let _ = app.emit("agent:planned", &cmds);
                             let _ = app.emit("agent:results", &results);
+                            emit_overlay_clicks(&app, &cmds, &results, &table_store);
                         }
                         "computer.label.updated" => {
                             let label: LabelUpdated = match serde_json::from_value(event.data) {
@@ -343,6 +507,20 @@ pub fn spawn_event_router(
                             }
                             let _ = app.emit("agent:label", &label);
                         }
+                        "computer.safety.started" | "computer.safety.finished" => {
+                            // The overlay flies to the target while the gate
+                            // decides; a withdrawn line takes it back.
+                            let phase = if event.kind == "computer.safety.started" {
+                                "started"
+                            } else {
+                                "finished"
+                            };
+                            let mut payload = event.data;
+                            if let Some(obj) = payload.as_object_mut() {
+                                obj.insert("phase".to_string(), serde_json::json!(phase));
+                            }
+                            let _ = app.emit("agent:safety", payload);
+                        }
                         "ax.query" => {
                             let query: AxQuery = match serde_json::from_value(event.data) {
                                 Ok(query) => query,
@@ -357,7 +535,7 @@ pub fn spawn_event_router(
                             // with its own COM apartment.
                             let bound = target.as_ref().map(|t| t.binding);
                             let app_name = target.as_ref().map(|t| t.name.clone());
-                            let frame_dims = last_frame.map(|(_, w, h)| [w, h]);
+                            let frame_dims = last_frame.map(|(_, w, h, _)| [w, h]);
                             let collected = tauri::async_runtime::spawn_blocking(move || {
                                 let _com = crate::winapi::ComGuard::new()?;
                                 crate::uia::win32::collect_for_query(bound, frame_dims)
@@ -390,7 +568,8 @@ pub fn spawn_event_router(
                             let _ = app.emit("agent:error", event.data);
                         }
                         "confirm.request" => {
-                            // The UI pill lands in sprint 2; emit so nothing is lost.
+                            // The UI pill (confirm-pill) shows the countdown
+                            // and answers confirm.reply (auto-deny on timeout).
                             let _ = app.emit("agent:confirm", event.data);
                         }
                         "session.created" => {
@@ -403,9 +582,15 @@ pub fn spawn_event_router(
                         }
                     }
                 }
-                notified = frames.recv() => {
-                    let Some((seq, w, h)) = notified else { break };
-                    last_frame = Some((seq, w, h));
+                notified = frames.recv(), if frames_active => {
+                    let Some((seq, w, h, region)) = notified else {
+                        // The capture pipeline ended (fail-closed private
+                        // mode, or the session closed): keep routing events.
+                        frames_active = false;
+                        log::warn!("capture pipeline ended");
+                        continue;
+                    };
+                    last_frame = Some((seq, w, h, region));
                     // A bound target: a fresh element table for the frame,
                     // throttled to one per second.
                     let Some(router_target) = &target else { continue };
@@ -416,11 +601,14 @@ pub fn spawn_event_router(
                     }
                     last_table_built = Some(std::time::Instant::now());
                     let (binding, name) = (router_target.binding, router_target.name.clone());
+                    let frame = [w, h];
+                    // Private frames carry their region; full screen uses the
+                    // primary monitor (what the capture sends).
+                    let region = region.unwrap_or_else(crate::winlist::win32::primary_bounds);
                     let collected = tauri::async_runtime::spawn_blocking(move || {
                         let _com = crate::winapi::ComGuard::new()?;
-                        let region = crate::winlist::win32::primary_bounds();
                         let (elements, truncated) =
-                            crate::uia::win32::collect_table(binding, region, [w, h])?;
+                            crate::uia::win32::collect_table(binding, region, frame)?;
                         let frontmost = crate::winlist::win32::foreground_pid() == Some(binding.pid)
                             && crate::winlist::win32::start_time(binding.pid) == Some(binding.start_time);
                         let (cx, cy) = crate::winlist::win32::cursor_pos();
@@ -429,14 +617,24 @@ pub fn spawn_event_router(
                     .await;
                     match collected {
                         Ok(Ok((elements, truncated, frontmost, cx, cy))) => {
-                            table_seq += 1;
-                            let env = crate::uia::ax_elements_envelope(
-                                &format!("t{table_seq}"),
-                                seq,
-                                [w, h],
-                                elements,
-                                truncated,
-                            );
+                            // unchanged (upstream send_table): identical
+                            // elements and frame size reuse the last table id.
+                            let unchanged = last_table
+                                .as_ref()
+                                .is_some_and(|(els, f, _)| *els == elements && *f == frame);
+                            let env = if unchanged {
+                                let id = last_table
+                                    .as_ref()
+                                    .map(|(_, _, id)| id.clone())
+                                    .unwrap_or_default();
+                                crate::uia::ax_elements_unchanged_envelope(&id, seq, frame)
+                            } else {
+                                table_serial += 1;
+                                let id = format!("t{table_serial}");
+                                table_store.record(id.clone(), seq, elements.clone());
+                                last_table = Some((elements.clone(), frame, id.clone()));
+                                crate::uia::ax_elements_envelope(&id, seq, frame, elements, truncated)
+                            };
                             if session.handle().send_envelope(&env).is_err() {
                                 log::info!("ax.elements send failed: session closed");
                                 break;

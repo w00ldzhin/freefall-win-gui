@@ -63,11 +63,18 @@ fn brain_url(config: &Config) -> String {
     format!("ws://{}:{}/v1/session", config.brain.host, config.brain.port)
 }
 
-/// The session.create for the client: dry-run and guide only (background
-/// acts in sprint 2 with the UIA act backend, drive with the consent UI),
-/// full-screen capture, platform windows. The owner handshake fields stay
-/// empty until sprint 4.
+/// The session.create for the client: dry-run and guide always, background
+/// when a target app is bound (it acts through UIA patterns, never the
+/// pointer; drive stays refused until the consent UI). A bound session
+/// captures `app` (only the target's windows, composited on black); an
+/// unbound one captures the full screen. Platform windows. The owner
+/// handshake fields stay empty until sprint 4.
 fn build_session_create(mode: &Mode, _config: &Config, target_app: Option<&str>) -> SessionCreate {
+    let bound = target_app.is_some();
+    let mut modes = vec!["dry-run".to_string(), "guide".to_string()];
+    if bound {
+        modes.push("background".to_string());
+    }
     SessionCreate {
         client: Some(format!(
             "freefall-win-gui/{}",
@@ -76,10 +83,17 @@ fn build_session_create(mode: &Mode, _config: &Config, target_app: Option<&str>)
         // TODO: the real display list (winapi monitors) — the brain defaults
         // to its own OS assumption until then.
         displays: None,
-        modes: vec!["dry-run".to_string(), "guide".to_string()],
+        modes,
         mode: mode.as_str().to_string(),
         input_backend: Some(
-            if *mode == Mode::Guide { "none" } else { "dry-run" }.to_string(),
+            if *mode == Mode::Guide {
+                "none"
+            } else if *mode == Mode::Background {
+                "uia"
+            } else {
+                "dry-run"
+            }
+            .to_string(),
         ),
         target_app: target_app.map(str::to_string),
         // live/voice.out/draw land in later sprints; ax.query/ax.elements
@@ -87,7 +101,7 @@ fn build_session_create(mode: &Mode, _config: &Config, target_app: Option<&str>)
         // the capabilities gate only the brain's requests).
         capabilities: vec![],
         drive_consent: None,
-        capture: Some("screen".to_string()),
+        capture: Some(if bound { "app" } else { "screen" }.to_string()),
         confirmations: Some(true),
         platform: Some("windows".to_string()),
         app_notes: None,
@@ -100,6 +114,37 @@ fn build_session_create(mode: &Mode, _config: &Config, target_app: Option<&str>)
 #[tauri::command]
 pub fn list_target_apps() -> Result<Vec<crate::winlist::AppEntry>, String> {
     list_target_apps_impl()
+}
+
+/// The overlay window's screen rect (the primary monitor): the overlay
+/// canvas maps global pixels into it.
+#[derive(Serialize)]
+pub struct OverlayMetrics {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[tauri::command]
+pub fn overlay_metrics() -> Result<OverlayMetrics, String> {
+    overlay_metrics_impl()
+}
+
+#[cfg(target_os = "windows")]
+fn overlay_metrics_impl() -> Result<OverlayMetrics, String> {
+    let b = crate::winlist::win32::primary_bounds();
+    Ok(OverlayMetrics {
+        x: b[0],
+        y: b[1],
+        width: b[2],
+        height: b[3],
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn overlay_metrics_impl() -> Result<OverlayMetrics, String> {
+    Err("overlay_metrics is Windows-only for now".to_string())
 }
 
 #[cfg(target_os = "windows")]
@@ -126,17 +171,6 @@ pub async fn send_task(
     if text.trim().is_empty() {
         return Err("empty request".to_string());
     }
-    let mode = match mode.as_deref() {
-        None | Some("dry-run") => Mode::DryRun,
-        Some("guide") => Mode::Guide,
-        Some("background") | Some("drive") => {
-            return Err(
-                "background and drive modes land in sprint 2; dry-run and guide work now"
-                    .to_string(),
-            )
-        }
-        Some(other) => return Err(format!("unknown mode {other}")),
-    };
 
     // Bind the target app when one is named: pid + start time, refused for
     // the system hosts (Windows Terminal, ApplicationFrameHost) by
@@ -160,6 +194,26 @@ pub async fn send_task(
         None => None,
     };
 
+    let mode = match mode.as_deref() {
+        None | Some("dry-run") => Mode::DryRun,
+        Some("guide") => Mode::Guide,
+        // Background acts on one app through UIA patterns: it needs the
+        // binding. Drive stays refused until the consent UI (sprint 4).
+        Some("background") => {
+            if router_target.is_none() {
+                return Err("background mode acts on one app: name a target app".to_string());
+            }
+            Mode::Background
+        }
+        Some("drive") => {
+            return Err(
+                "drive mode needs the app's consent flow, which this client does not have yet"
+                    .to_string(),
+            )
+        }
+        Some(other) => return Err(format!("unknown mode {other}")),
+    };
+
     let arc = state.inner().clone();
     // Reuse the live session or raise a new one. The guard never crosses an
     // await: the handle is cloned out first.
@@ -171,9 +225,12 @@ pub async fn send_task(
                 let config = arc.config.lock().map_err(|e| e.to_string())?.clone();
                 let url = brain_url(&config);
                 let create = build_session_create(&mode, &config, named.as_deref());
-                let (frame_tx, frame_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (frame_tx, frame_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<(u32, u32, u32, Option<[f64; 4]>)>();
                 let session = Session::connect(&url, &create).await?;
-                session.start_capture(CAPTURE_INTERVAL, frame_tx).await?;
+                session
+                    .start_capture(CAPTURE_INTERVAL, frame_tx, router_target.as_ref().map(|t| t.binding))
+                    .await?;
                 let handle = session.handle();
                 spawn_event_router(app, session, mode, router_target, frame_rx);
                 *arc.session.lock().map_err(|e| e.to_string())? = Some(handle.clone());
@@ -189,12 +246,19 @@ pub async fn send_task(
     Ok(())
 }
 
+/// The confirm-pill answer: `confirm.reply` into the live session. The
+/// brain also denies on its own timeout; this is the explicit client answer
+/// (protocol: a timeout is a denial).
 #[tauri::command]
 pub fn confirm(state: State<'_, Arc<AppState>>, confirm_id: String, approved: bool) -> Result<(), String> {
-    // TODO(sprint-2): confirm.reply into the active session (the UI pill).
-    log::debug!("confirm {confirm_id} approved={approved}");
-    let _ = state;
-    Ok(())
+    let handle = { state.session.lock().map_err(|e| e.to_string())?.clone() };
+    match handle {
+        Some(handle) => handle.send_envelope(&Envelope::client(
+            "confirm.reply",
+            serde_json::json!({ "confirm_id": confirm_id, "approved": approved }),
+        )),
+        None => Err("no active session".to_string()),
+    }
 }
 
 #[tauri::command]

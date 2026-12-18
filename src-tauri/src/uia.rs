@@ -415,21 +415,175 @@ pub fn ax_result_envelope(
     }
 }
 
+/// The `ax.elements` envelope when the table is identical to the last one:
+/// the same table id, `unchanged: true`, no elements (upstream send_table).
+pub fn ax_elements_unchanged_envelope(table: &str, frame_seq: u32, frame: [u32; 2]) -> Envelope {
+    Envelope {
+        kind: "ax.elements".to_string(),
+        id: None,
+        session: None,
+        ts: None,
+        data: serde_json::json!({
+            "table": table,
+            "frame_seq": frame_seq,
+            "frame": frame,
+            "unchanged": true,
+        }),
+    }
+}
+
+// ── background-mode element actions (ported from upstream uia.rs) ──────────
+
+/// What an element line asks of the accessibility backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AxAction {
+    Focus,
+    Press,
+    Insert(String),
+}
+
+/// What the backend does through UI Automation for one action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiaAct {
+    Invoke,
+    Toggle,
+    Select,
+    Expand,
+    /// LegacyIAccessiblePattern.DoDefaultAction: the last press fallback.
+    DefaultAction,
+    Focus,
+    /// ValuePattern.SetValue with the whole new value.
+    SetValue(String),
+}
+
+impl UiaAct {
+    /// `observed.via` for the result.
+    pub fn via(&self) -> &'static str {
+        match self {
+            UiaAct::Invoke | UiaAct::Toggle | UiaAct::Select | UiaAct::Expand | UiaAct::DefaultAction => "ax-press",
+            UiaAct::Focus => "ax-focus",
+            UiaAct::SetValue(_) => "ax-value",
+        }
+    }
+}
+
+/// Pick the pattern for an action, without the pointer (ported from upstream
+/// uia::plan_act). `current` is the field's ValuePattern.Value read just
+/// before (never for a password field); typed text is appended to it.
+/// `background` is the session mode: in Background mode the client must not
+/// steal foreground focus (#747), so actions whose whole point is focusing
+/// are refused with a recoverable `background_focus` error the planner can
+/// work around. Invoke/SetValue still run.
+pub fn plan_act(
+    e: &UiaElement,
+    action: &AxAction,
+    current: Option<&str>,
+    background: bool,
+) -> Result<UiaAct, String> {
+    // A password field is never read or typed by element, ever.
+    if e.is_password {
+        return Err("bad_command: secure text fields are never read or typed by element".into());
+    }
+    if background {
+        let wants_focus = match action {
+            AxAction::Focus => true,
+            // Press on a field plans to Focus (below): same refusal.
+            AxAction::Press => matches!(role(e.control_type), "field" | "combobox" | "document"),
+            AxAction::Insert(_) => false,
+        };
+        if wants_focus {
+            return Err("background_focus: focusing would steal the foreground in Background mode; use coordinates or Drive mode".into());
+        }
+    }
+    let p = e.patterns;
+    let field = matches!(role(e.control_type), "field" | "combobox" | "document");
+    Ok(match action {
+        AxAction::Focus => UiaAct::Focus,
+        AxAction::Press if p.invoke => UiaAct::Invoke,
+        AxAction::Press if p.toggle => UiaAct::Toggle,
+        AxAction::Press if p.selection_item => UiaAct::Select,
+        AxAction::Press if p.expand_collapse => UiaAct::Expand,
+        // "press #N" on a text field focuses it (the planner prompt says so).
+        AxAction::Press if field => UiaAct::Focus,
+        // Only when no modern pattern is there: one action, chosen here,
+        // never a try-and-fall-through.
+        AxAction::Press if p.default_action => UiaAct::DefaultAction,
+        AxAction::Press => return Err("bad_command: element has no press action".into()),
+        AxAction::Insert(text) if p.value => {
+            let current = current.ok_or("bad_command: could not read the current field value")?;
+            UiaAct::SetValue(format!("{current}{text}"))
+        }
+        AxAction::Insert(_) => return Err("bad_command: element takes no text".into()),
+    })
+}
+
+/// The live element the session picked from the table: walked with the same
+/// rules as the table (other processes and password subtrees skipped), same
+/// role and names, rect within a pixel. None when it is gone.
+pub fn locate<'a>(
+    roots: &'a [UiaElement],
+    el: &AxElement,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+    target: TargetBinding,
+) -> Option<&'a UiaElement> {
+    fn walk<'a>(
+        e: &'a UiaElement,
+        el: &AxElement,
+        start_time: &dyn Fn(u32) -> Option<u64>,
+        target: TargetBinding,
+    ) -> Option<&'a UiaElement> {
+        if e.is_password
+            || start_time(e.process_id) != Some(target.start_time)
+            || e.process_id != target.pid
+        {
+            return None;
+        }
+        let n = to_ax(
+            &UiaElement {
+                children: Vec::new(),
+                ..e.clone()
+            },
+            start_time,
+        );
+        let close = |a: i64, b: i64| (a - b).abs() <= 1;
+        if n.role == el.role
+            && (n.title.as_ref(), n.label.as_ref(), n.id.as_ref())
+                == (el.title.as_ref(), el.label.as_ref(), el.id.as_ref())
+            && close(n.rect[0], el.x)
+            && close(n.rect[1], el.y)
+            && close(n.rect[2], el.w)
+            && close(n.rect[3], el.h)
+        {
+            return Some(e);
+        }
+        e.children.iter().find_map(|c| walk(c, el, start_time, target))
+    }
+    roots.iter().find_map(|r| walk(r, el, start_time, target))
+}
+
 // ── Win32 UIA reader side (ported from upstream win/ax.rs, tree only) ──────
 
 #[cfg(target_os = "windows")]
 pub mod win32 {
-    use super::{clip_value, element_table, frame_rect, property, to_ax, AxNode, UiaElement};
+    use super::{
+        clip_value, element_table, frame_rect, locate, plan_act, property, to_ax, AxAction, AxNode,
+        Patterns, UiaAct, UiaElement,
+    };
     use crate::protocol::AxElement;
     use crate::winlist::TargetBinding;
+    use windows::core::BSTR;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-        IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-        UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
-        UIA_HelpTextPropertyId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
-        UIA_IsPasswordPropertyId, UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId,
-        UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
+        IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+        IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
+        IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree,
+        UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
+        UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId,
+        UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
+        UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
+        UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId,
+        UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
     };
 
     // The pure module's ids are the SDK's: checked when this compiles for
@@ -586,55 +740,177 @@ pub mod win32 {
         }
     }
 
-    /// The element tree of the bound target as AxNodes: only the target's own
-    /// top-level windows are read (Store apps from their CoreWindow), rects
-    /// mapped into the frame that shows `region` at `frame`.
+    impl UiaReader {
+        /// The bound target's own top-level windows as cached element trees:
+        /// only the target is read (Store apps from their CoreWindow), rects
+        /// mapped into the frame that shows `region` at `frame`.
+        fn read_roots(
+            &mut self,
+            target: TargetBinding,
+            region: [f64; 4],
+            frame: [u32; 2],
+        ) -> Result<Vec<UiaElement>, String> {
+            self.store.clear();
+            // The target must still be the same instance: fail closed on exit
+            // or pid reuse.
+            if crate::winlist::win32::start_time(target.pid) != Some(target.start_time) {
+                return Err("uia: the target app exited".into());
+            }
+            let windows = crate::winlist::win32::windows();
+            let classes: Vec<(isize, String)> = crate::winlist::paint_order(&windows, target)
+                .into_iter()
+                .rev()
+                .map(|(hwnd, _)| {
+                    (
+                        hwnd,
+                        crate::winlist::win32::class_name(crate::winlist::win32::hwnd(hwnd)),
+                    )
+                })
+                .collect();
+            let classes: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
+            let mut roots = Vec::new();
+            for hwnd in crate::winlist::ax_windows(&classes) {
+                // A Store app is read from its CoreWindow: the frame around it
+                // belongs to the frame host, and to_ax drops other processes' nodes.
+                let (pid, root) = crate::winlist::win32::owner_of(crate::winlist::win32::hwnd(hwnd));
+                if pid != target.pid {
+                    continue; // changed owner between the list and the read
+                }
+                // SAFETY: a window of the target, checked just above.
+                let root = match unsafe {
+                    self.uia
+                        .ElementFromHandleBuildCache(crate::winlist::win32::hwnd(root), &self.cache)
+                } {
+                    Ok(r) => r,
+                    Err(_) => continue, // closed between the list and the read
+                };
+                let mut e = self.read(&root, false, 0)?;
+                map_rects(&mut e, region, frame);
+                roots.push(e);
+            }
+            Ok(roots)
+        }
+
+        /// The control patterns an element supports, asked at act time.
+        fn patterns(e: &IUIAutomationElement) -> Patterns {
+            // SAFETY: pattern queries on a live element; failures mean "not supported".
+            unsafe {
+                Patterns {
+                    invoke: e
+                        .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                        .is_ok(),
+                    toggle: e
+                        .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                        .is_ok(),
+                    selection_item: e
+                        .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                            UIA_SelectionItemPatternId,
+                        )
+                        .is_ok(),
+                    expand_collapse: e
+                        .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                            UIA_ExpandCollapsePatternId,
+                        )
+                        .is_ok(),
+                    value: e
+                        .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                        .is_ok(),
+                    default_action: e
+                        .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                            UIA_LegacyIAccessiblePatternId,
+                        )
+                        .and_then(|p| p.CurrentDefaultAction())
+                        .is_ok_and(|a| !a.is_empty()),
+                }
+            }
+        }
+    }
+
+    /// The element tree of the bound target as AxNodes.
     pub fn tree(
         target: TargetBinding,
         region: [f64; 4],
         frame: [u32; 2],
     ) -> Result<Vec<AxNode>, String> {
         let mut reader = UiaReader::new()?;
-        // The target must still be the same instance: fail closed on exit
-        // or pid reuse.
-        if crate::winlist::win32::start_time(target.pid) != Some(target.start_time) {
-            return Err("uia: the target app exited".into());
-        }
-        let windows = crate::winlist::win32::windows();
-        let classes: Vec<(isize, String)> = crate::winlist::paint_order(&windows, target)
-            .into_iter()
-            .rev()
-            .map(|(hwnd, _)| {
-                (
-                    hwnd,
-                    crate::winlist::win32::class_name(crate::winlist::win32::hwnd(hwnd)),
-                )
-            })
-            .collect();
-        let classes: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
+        let roots = reader.read_roots(target, region, frame)?;
         let start = crate::winlist::win32::memo_start_time();
-        let mut nodes = Vec::new();
-        for hwnd in crate::winlist::ax_windows(&classes) {
-            // A Store app is read from its CoreWindow: the frame around it
-            // belongs to the frame host, and to_ax drops other processes' nodes.
-            let (pid, root) = crate::winlist::win32::owner_of(crate::winlist::win32::hwnd(hwnd));
-            if pid != target.pid {
-                continue; // changed owner between the list and the read
-            }
-            // SAFETY: a window of the target, checked just above.
-            let root = match unsafe {
-                reader
-                    .uia
-                    .ElementFromHandleBuildCache(crate::winlist::win32::hwnd(root), &reader.cache)
-            } {
-                Ok(r) => r,
-                Err(_) => continue, // closed between the list and the read
-            };
-            let mut e = reader.read(&root, false, 0)?;
-            map_rects(&mut e, region, frame);
-            nodes.push(to_ax(&e, &start));
+        Ok(roots.iter().map(|e| to_ax(e, &start)).collect())
+    }
+
+    /// Execute one element action through UI Automation patterns — never the
+    /// pointer (upstream `win/ax.rs` act + `session.rs` run_element): locate
+    /// the live element (password subtrees and other processes skipped, rect
+    /// within a pixel), re-read the field value for Insert (never a password
+    /// field), plan the pattern, execute it. `background` refuses
+    /// focus-stealing actions (#747). Returns the `observed.via`.
+    pub fn act_element(
+        binding: TargetBinding,
+        el: &AxElement,
+        action: AxAction,
+        region: [f64; 4],
+        frame: [u32; 2],
+    ) -> Result<String, String> {
+        let mut reader = UiaReader::new()?;
+        let roots = reader.read_roots(binding, region, frame)?;
+        let start = crate::winlist::win32::memo_start_time();
+        let found = locate(&roots, el, &start, binding).ok_or("stale_target")?;
+        let handle = found.handle;
+        let mut e = found.clone();
+        // The live patterns, asked at act time.
+        if let Some(live) = reader.store.get(handle) {
+            e.patterns = UiaReader::patterns(live);
         }
-        Ok(nodes)
+        // The current text, to append to (never read for a password field:
+        // plan_act refuses those before anything is read or written).
+        let current = if matches!(action, AxAction::Insert(_)) && !e.is_password {
+            reader.store.get(handle).and_then(|live| {
+                // SAFETY: ValuePattern on a live, non-password element.
+                unsafe {
+                    live.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()
+                }
+                .and_then(|p| {
+                    // SAFETY: a valid pattern on a live element.
+                    unsafe { p.CurrentValue().ok() }.map(|v| v.to_string())
+                })
+            })
+        } else {
+            None
+        };
+        let act = plan_act(&e, &action, current.as_deref(), true)?;
+        let live = reader.store.get(handle).ok_or("stale_target")?;
+        // SAFETY: pattern calls on a live element of the bound target.
+        unsafe {
+            match &act {
+                UiaAct::Invoke => live
+                    .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                    .and_then(|p| p.Invoke()),
+                UiaAct::Toggle => live
+                    .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                    .and_then(|p| p.Toggle()),
+                UiaAct::Select => live
+                    .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                        UIA_SelectionItemPatternId,
+                    )
+                    .and_then(|p| p.Select()),
+                UiaAct::Expand => live
+                    .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                        UIA_ExpandCollapsePatternId,
+                    )
+                    .and_then(|p| p.Expand()),
+                UiaAct::DefaultAction => live
+                    .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                        UIA_LegacyIAccessiblePatternId,
+                    )
+                    .and_then(|p| p.DoDefaultAction()),
+                UiaAct::Focus => live.SetFocus(),
+                UiaAct::SetValue(v) => live
+                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    .and_then(|p| p.SetValue(&BSTR::from(v.as_str()))),
+            }
+        }
+        .map_err(err("act"))?;
+        Ok(act.via().to_string())
     }
 
     /// The numbered element table of a bound target (ax.elements payload).
@@ -972,6 +1248,202 @@ mod tests {
         assert!(json["data"].get("app").is_none());
         assert!(json["data"].get("frame").is_none());
         assert_eq!(json["data"]["query_id"], "ax_2");
+    }
+
+    // ── background element actions (ported from upstream uia.rs tests) ─────
+
+    fn fixture() -> (UiaElement, TargetBinding) {
+        let me = TargetBinding {
+            pid: 10,
+            start_time: 99,
+        };
+        let mut field = UiaElement {
+            handle: 1,
+            control_type: control::EDIT,
+            name: "Name".into(),
+            is_enabled: true,
+            process_id: 10,
+            rect: [10, 20, 200, 24],
+            ..Default::default()
+        };
+        field.patterns.value = true;
+        let mut button = UiaElement {
+            handle: 2,
+            control_type: control::BUTTON,
+            name: "Press me".into(),
+            is_enabled: true,
+            process_id: 10,
+            rect: [10, 100, 90, 30],
+            ..Default::default()
+        };
+        button.patterns.invoke = true;
+        let mut pw = UiaElement {
+            handle: 3,
+            control_type: control::EDIT,
+            name: "Press me".into(),
+            is_password: true,
+            is_enabled: true,
+            process_id: 10,
+            rect: [10, 100, 90, 30],
+            ..Default::default()
+        };
+        pw.patterns = Patterns {
+            invoke: true,
+            value: true,
+            ..Default::default()
+        };
+        let window = UiaElement {
+            handle: 0,
+            control_type: control::WINDOW,
+            name: "Fixture".into(),
+            is_enabled: true,
+            process_id: 10,
+            rect: [0, 0, 400, 300],
+            children: vec![pw, field, button],
+            ..Default::default()
+        };
+        (window, me)
+    }
+
+    #[test]
+    fn actions_pick_a_pattern_without_the_pointer() {
+        let (window, _) = fixture();
+        let [pw, field, button] = [&window.children[0], &window.children[1], &window.children[2]];
+        assert_eq!(plan_act(button, &AxAction::Press, None, false).unwrap(), UiaAct::Invoke);
+        assert_eq!(
+            plan_act(button, &AxAction::Focus, None, false).unwrap().via(),
+            "ax-focus"
+        );
+        assert!(plan_act(button, &AxAction::Insert("x".into()), None, false).is_err());
+        assert_eq!(plan_act(field, &AxAction::Press, None, false).unwrap(), UiaAct::Focus);
+        let insert = AxAction::Insert("lo".into());
+        let set = plan_act(field, &insert, Some("hel"), false).unwrap();
+        assert_eq!((set.via(), set), ("ax-value", UiaAct::SetValue("hello".into())));
+        let empty = plan_act(field, &insert, Some(""), false).unwrap();
+        assert_eq!(empty, UiaAct::SetValue("lo".into()));
+        assert!(plan_act(field, &insert, None, false).is_err());
+        // Never a password field, for anything.
+        assert!(plan_act(pw, &AxAction::Insert("secret".into()), None, false).is_err());
+        assert!(plan_act(pw, &AxAction::Press, None, false).is_err());
+        let mut check = UiaElement {
+            control_type: control::CHECK_BOX,
+            ..Default::default()
+        };
+        check.patterns.toggle = true;
+        assert_eq!(plan_act(&check, &AxAction::Press, None, false).unwrap(), UiaAct::Toggle);
+        let text = UiaElement {
+            control_type: control::TEXT,
+            ..Default::default()
+        };
+        assert!(plan_act(&text, &AxAction::Press, None, false).is_err());
+    }
+
+    #[test]
+    fn default_action_is_the_last_press_fallback_and_never_for_passwords() {
+        // A classic Win32 control with only LegacyIAccessible: pressable without the pointer.
+        let mut legacy = UiaElement {
+            control_type: control::BUTTON,
+            ..Default::default()
+        };
+        legacy.patterns.default_action = true;
+        let act = plan_act(&legacy, &AxAction::Press, None, false).unwrap();
+        assert_eq!((act.via(), act), ("ax-press", UiaAct::DefaultAction));
+        // A modern pattern always wins; a text field is still focused, not "pressed".
+        legacy.patterns.invoke = true;
+        assert_eq!(
+            plan_act(&legacy, &AxAction::Press, None, false).unwrap(),
+            UiaAct::Invoke
+        );
+        let mut field = UiaElement {
+            control_type: control::EDIT,
+            ..Default::default()
+        };
+        field.patterns.default_action = true;
+        assert_eq!(plan_act(&field, &AxAction::Press, None, false).unwrap(), UiaAct::Focus);
+        // Never on a password field, and never for typing.
+        let mut pw = UiaElement {
+            control_type: control::EDIT,
+            is_password: true,
+            ..Default::default()
+        };
+        pw.patterns.default_action = true;
+        assert!(plan_act(&pw, &AxAction::Press, None, false).is_err());
+        let mut other = UiaElement {
+            control_type: control::BUTTON,
+            ..Default::default()
+        };
+        other.patterns.default_action = true;
+        assert!(plan_act(&other, &AxAction::Insert("x".into()), None, false).is_err());
+    }
+
+    #[test]
+    fn background_refuses_focus_stealing_actions() {
+        // #747: in Background mode, Focus and Press-on-a-field (which plans
+        // to Focus) would steal the foreground window. Refuse recoverably.
+        let button = UiaElement {
+            control_type: control::BUTTON,
+            patterns: Patterns {
+                invoke: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let field = UiaElement {
+            control_type: control::EDIT,
+            patterns: Patterns {
+                value: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = plan_act(&button, &AxAction::Focus, None, true).unwrap_err();
+        assert!(err.starts_with("background_focus"), "{err}");
+        let err = plan_act(&field, &AxAction::Press, None, true).unwrap_err();
+        assert!(err.starts_with("background_focus"), "{err}");
+        // Invoke and SetValue still run in Background.
+        assert_eq!(plan_act(&button, &AxAction::Press, None, true).unwrap(), UiaAct::Invoke);
+        assert!(matches!(
+            plan_act(&field, &AxAction::Insert("x".into()), Some(""), true).unwrap(),
+            UiaAct::SetValue(_)
+        ));
+        // Drive mode (background=false) keeps Focus.
+        assert_eq!(plan_act(&button, &AxAction::Focus, None, false).unwrap(), UiaAct::Focus);
+    }
+
+    #[test]
+    fn locate_finds_the_table_element_and_never_a_password_field() {
+        let (window, me) = fixture();
+        let start = |pid: u32| (pid == 10).then_some(99);
+        let (table, _) = element_table(&[to_ax(&window, &start)], me, [400, 300]);
+        let button = table.iter().find(|e| e.role == "button").unwrap();
+        // The password field has the same name and rect; it is skipped, the button found.
+        assert_eq!(
+            locate(std::slice::from_ref(&window), button, &start, me)
+                .unwrap()
+                .handle,
+            2
+        );
+        let mut moved = button.clone();
+        moved.y += 5;
+        assert!(locate(std::slice::from_ref(&window), &moved, &start, me).is_none());
+        let reused = TargetBinding { pid: 10, start_time: 1 };
+        assert!(
+            locate(std::slice::from_ref(&window), button, &start, reused).is_none(),
+            "pid reused"
+        );
+    }
+
+    #[test]
+    fn ax_elements_unchanged_envelope_carries_the_id_and_no_elements() {
+        let env = ax_elements_unchanged_envelope("t3", 17, [1280, 800]);
+        assert_eq!(env.kind, "ax.elements");
+        let json = serde_json::to_value(&env).unwrap();
+        assert_eq!(json["data"]["table"], "t3");
+        assert_eq!(json["data"]["frame_seq"], 17);
+        assert_eq!(json["data"]["frame"], serde_json::json!([1280, 800]));
+        assert_eq!(json["data"]["unchanged"], true);
+        assert!(json["data"].get("elements").is_none(), "no elements when unchanged");
+        assert!(json["data"].get("truncated").is_none());
     }
 
     #[test]

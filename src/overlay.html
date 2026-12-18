@@ -6,13 +6,16 @@
   <title>Freefall Overlay</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
-<body class="theme-dark overlay-body">
+<body class="theme-dark overlay-body" data-window="overlay">
   <!--
-    Overlay: прозрачное always-on-top окно поверх экрана.
-    В MVP: индикатор "полёта к цели" (computer.safety.started target)
-    и отметки выполненных кликов (computer.command.results).
-    TODO(sprint-2+): draw-слой (x-draw), follow-окнам/элементам, draw.event.
-    Окно click-through: set_ignore_cursor_events(true) на стороне Rust.
+    Overlay: прозрачное click-through окно поверх экрана.
+    Исключено из захвата (WDA_EXCLUDEFROMCAPTURE) — модель не видит
+    собственные маркеры. События из router'а (session.rs):
+      agent:safety {phase: started|finished, target?{x,y}, withdrawn?, cmd_id}
+        — индикатор прицеливания, пока safety-gate решает;
+      agent:click  {cmd_id, x, y, w?, h?} — глобальные физические пиксели;
+        пульсирующий маркер клика (точка) или рамки элемента (прямоугольник)
+        с автоочисткой через ~1.5 сек.
   -->
   <canvas id="overlay-canvas"></canvas>
   <script src="app.js"></script>

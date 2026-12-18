@@ -10,6 +10,10 @@
 
 const tauri = window.__TAURI__ || null;
 
+// This script serves both windows: the Command Box (index.html) and the
+// transparent overlay (overlay.html, marked with data-window="overlay").
+const IS_OVERLAY = document.body?.dataset?.window === "overlay";
+
 const $ = (id) => document.getElementById(id);
 
 // ── состояния из computer.label.updated (protocol: LabelUpdated) ──
@@ -268,8 +272,112 @@ function toggleMic() {
   //   → input.audio.end; on-device STT fallback при error.speech_fallback.
 }
 
+// ── overlay window: aiming indicator + click markers ──────
+function bindOverlay() {
+  const t = window.__TAURI__;
+  const canvas = $("overlay-canvas");
+  if (!canvas || !t?.core?.invoke || !t?.event?.listen) return;
+  const ctx = canvas.getContext("2d");
+  let origin = { x: 0, y: 0 };
+  /** @type {{x:number,y:number,w:number,h:number,born:number}[]} */
+  let markers = [];
+  let safety = null; // {x, y} while the gate decides
+
+  // The overlay covers the primary monitor; global physical pixels map into
+  // it. The backing store is the physical rect (1 canvas px = 1 screen
+  // physical px), the CSS size divides by the device pixel ratio so the
+  // canvas fills the viewport at any display scale.
+  t.core
+    .invoke("overlay_metrics")
+    .then((m) => {
+      origin = { x: m.x, y: m.y };
+      canvas.width = Math.round(m.width);
+      canvas.height = Math.round(m.height);
+      const dpr = window.devicePixelRatio || 1;
+      canvas.style.width = `${m.width / dpr}px`;
+      canvas.style.height = `${m.height / dpr}px`;
+    })
+    .catch((err) => console.warn("overlay_metrics:", err));
+
+  // computer.safety.started/finished: the crosshair flies to the target
+  // while the gate decides; a withdrawn line takes it back.
+  t.event.listen("agent:safety", (e) => {
+    const p = e.payload || {};
+    if (p.phase === "started" && !p.withdrawn) {
+      const target = p.target || {};
+      if (target.x !== undefined && target.y !== undefined) {
+        safety = { x: target.x, y: target.y };
+      }
+    } else {
+      safety = null;
+    }
+  });
+
+  // Command executions: a point marker (coordinate lines) or an element
+  // rect, pulsing with auto-clear after ~1.5 s.
+  t.event.listen("agent:click", (e) => {
+    const p = e.payload;
+    if (!p) return;
+    markers.push({
+      x: p.x,
+      y: p.y,
+      w: p.w || 0,
+      h: p.h || 0,
+      born: performance.now(),
+    });
+  });
+
+  const MARKER_MS = 1500;
+  function frame(now) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (safety) {
+      const x = safety.x - origin.x;
+      const y = safety.y - origin.y;
+      ctx.strokeStyle = "rgba(249, 115, 22, 0.9)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(x, y, 14, 0, Math.PI * 2);
+      ctx.moveTo(x - 22, y);
+      ctx.lineTo(x - 8, y);
+      ctx.moveTo(x + 8, y);
+      ctx.lineTo(x + 22, y);
+      ctx.moveTo(x, y - 22);
+      ctx.lineTo(x, y - 8);
+      ctx.moveTo(x, y + 8);
+      ctx.lineTo(x, y + 22);
+      ctx.stroke();
+    }
+    markers = markers.filter((m) => now - m.born < MARKER_MS);
+    for (const m of markers) {
+      const t01 = (now - m.born) / MARKER_MS;
+      const alpha = 1 - t01;
+      const x = m.x - origin.x;
+      const y = m.y - origin.y;
+      ctx.strokeStyle = `rgba(249, 115, 22, ${alpha.toFixed(3)})`;
+      ctx.lineWidth = 2.5;
+      if (m.w > 0 && m.h > 0) {
+        const grow = 6 * t01;
+        ctx.strokeRect(x - grow, y - grow, m.w + grow * 2, m.h + grow * 2);
+      } else {
+        const r = 6 + 18 * t01;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = `rgba(249, 115, 22, ${(alpha * 0.35).toFixed(3)})`;
+        ctx.fill();
+      }
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+
 // ── wire ──────────────────────────────────────────────────
 document.addEventListener("DOMContentLoaded", () => {
+  if (IS_OVERLAY) {
+    bindOverlay();
+    return;
+  }
   init();
 
   const ask = $("ask-input");
