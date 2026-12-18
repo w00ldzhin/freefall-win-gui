@@ -1,0 +1,17 @@
+# Rust
+target/
+
+# Node
+node_modules/
+
+# OS
+.DS_Store
+
+# Logs
+*.log
+
+# Reference checkout (stays outside this repo)
+upstream-freefall/
+
+# Tauri generated schemas
+src-tauri/gen/
