@@ -1289,6 +1289,19 @@ pub fn hide_window(app: tauri::AppHandle, label: String) -> Result<(), String> {
     win.hide().map_err(|e| e.to_string())
 }
 
+/// Resize the main window to its content (Command Box auto-fit): the frontend
+/// measures `.command-box` and asks for the new logical size, so no empty
+/// rectangle is left below the panel when a section shows or hides.
+#[tauri::command]
+pub fn set_window_size(app: tauri::AppHandle, width: f64, height: f64) -> Result<(), String> {
+    use tauri::{LogicalSize, Manager};
+    let win = app
+        .get_webview_window("main")
+        .ok_or_else(|| "no window main".to_string())?;
+    win.set_size(LogicalSize::new(width, height))
+        .map_err(|e| e.to_string())
+}
+
 // ── tests (sprint 4: config patch + doctor checks) ─────────────────────────
 
 #[cfg(test)]

@@ -460,6 +460,30 @@ async fn wait_listening(host: &str, port: u16, timeout: Duration) -> bool {
     false
 }
 
+/// The brain launch / connect failure in plain words (the Command Box error
+/// plate): the raw errors are English and technical — the user must see right
+/// away what is not configured (Python, API key, port). Unknown errors pass
+/// through unchanged.
+pub fn explain_brain_error(raw: &str) -> String {
+    let lower = raw.to_lowercase();
+    if lower.contains("brain python not found") {
+        return "Не найден Python для freefall-brain. Укажите путь к python.exe в Настройках → Brain (например brain\\python\\python.exe MSI-установки или venv репозитория freefall).".to_string();
+    }
+    if lower.contains("did not start listening") {
+        return "Brain не поднялся за отведённое время — вероятно, не задан API-ключ или ошибка провайдера. Откройте «Диагностику» и проверьте лог brain.".to_string();
+    }
+    if lower.contains("could not start the brain") {
+        return format!("Не удалось запустить процесс brain: {raw}");
+    }
+    if lower.contains("are all taken") {
+        return "Порты 8765–8775 заняты другими программами. Освободите порт или перезапустите brain из меню трея.".to_string();
+    }
+    if lower.contains("ws connect") {
+        return "Не удаётся подключиться к brain — вероятно, он не запущен. Запустите его из меню трея («Перезапустить Brain») или откройте «Диагностику».".to_string();
+    }
+    raw.to_string()
+}
+
 /// The brain's Python: the configured path, or `python` from PATH. In the MSI
 /// install the GUI config points at `<install>\brain\python\python.exe`
 /// (clients/windows/src/brain.rs::bundled_python).
@@ -828,5 +852,44 @@ mod tests {
         assert!(text.contains("OPENAI_BASE_URL=http://127.0.0.1:8080/v1"), "{text}");
         assert!(text.contains("OPENAI_API_KEY=sk-no-key-required"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── error plate: plain words for launch/connect failures ────────────────
+
+    #[test]
+    fn a_missing_python_is_explained_as_such() {
+        let raw = r#"brain python not found: "C:\brain\python.exe""#;
+        let text = explain_brain_error(raw);
+        assert!(text.contains("Python"), "{text}");
+        assert!(text.contains("python.exe"), "{text}");
+        assert_ne!(text, raw, "the raw technical error is not user-facing");
+    }
+
+    #[test]
+    fn a_silent_brain_points_to_the_key_and_diagnostics() {
+        let text = explain_brain_error(
+            "the brain did not start listening on 127.0.0.1:8765 within 30s; see C:\\logs\\brain.log",
+        );
+        assert!(
+            text.contains("ключ") || text.contains("диагностик"),
+            "the user learns what to check: {text}"
+        );
+    }
+
+    #[test]
+    fn a_dead_socket_says_the_brain_is_probably_not_running() {
+        let text = explain_brain_error(
+            "ws connect ws://127.0.0.1:8765/v1/session: connection refused (os error 10061)",
+        );
+        assert!(
+            text.contains("не запущен") || text.contains("диагностик"),
+            "the user learns what to do: {text}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_error_passes_through_unchanged() {
+        let raw = "something unusual happened";
+        assert_eq!(explain_brain_error(raw), raw);
     }
 }

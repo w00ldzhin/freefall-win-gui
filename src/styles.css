@@ -96,7 +96,9 @@ body {
 /* ── панель Command Box (PopoverView: width 360, radius 14, material) ── */
 .command-box {
   width: 360px;
-  max-height: 560px;
+  /* max-height убран: высота окна подстраивается под контент (app.js
+     fitWindowToContent) — фиксированный потолок только резал бы длинный
+     таймлайн шагов. */
   margin: 8px;
   display: flex;
   flex-direction: column;
@@ -252,6 +254,37 @@ body {
   white-space: nowrap;
   flex-shrink: 0;
 }
+
+/* ── Плашка ошибки (сбой start_brain / send_task) ────────────────────── */
+.cb-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 14px 0;
+  padding: 8px 10px;
+  background: rgba(255, 85, 119, 0.12);
+  border: 1px solid rgba(255, 85, 119, 0.45);
+  border-radius: var(--radius-field);
+  font-size: 12px;
+  color: var(--cutaway);
+  line-height: 1.35;
+}
+.cb-error[hidden] { display: none; }
+.cb-error-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.cb-error-doctor {
+  flex-shrink: 0;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  background: var(--surface);
+  color: var(--ink);
+  white-space: nowrap;
+}
+.cb-error-doctor:hover { background: rgba(255, 255, 255, 0.08); }
 
 /* ── segmented control режимов (ModeSegments) ───────────────────────── */
 .cb-modes-wrap { padding: 10px 14px 12px; }

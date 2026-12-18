@@ -15,7 +15,7 @@
     Дизайн-токены — Theme.swift (Palette/Typography/Radius/Space).
   -->
   <main id="command-box" class="command-box">
-    <header class="cb-header">
+    <header class="cb-header" data-tauri-drag-region="deep">
       <div class="cb-brand">
         <!-- DropMark (DropShape): капля с градиентом canopyHi→canopy→canopyDeep
              и белой обводкой; кончик в верхнем левом углу (3,3). -->
@@ -64,6 +64,14 @@
       />
       <span class="cb-hotkey-chip" id="hotkey-chip" title="Глобальный шорткат Command Box">^Space</span>
     </section>
+
+    <!-- Плашка ошибки (понятный вывод сбоя brain / задачи): текст + кнопка
+         «Открыть диагностику». Показывается при ошибке start_brain/send_task
+         вместо одиночной точки ● Error. -->
+    <div id="error-banner" class="cb-error" hidden>
+      <span class="cb-error-text" id="error-text"></span>
+      <button class="cb-error-doctor" id="error-doctor" type="button">Открыть диагностику</button>
+    </div>
 
     <!-- Segmented control режимов (ModeSegments): активная вкладка —
          приподнятая surface-плашка с белым текстом (без оранжевой заливки). -->

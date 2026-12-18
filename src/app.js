@@ -38,6 +38,84 @@ function setLabel(label) {
   if (text) text.textContent = label;
 }
 
+// ── автоподстройка высоты окна (main) под контент ─────────────────────────
+// Окно создаётся с фиксированной высотой (tauri.conf.json); контент меняет
+// высоту (секция «Now», плашка ошибки, таймлайн шагов) — окно идёт за ним
+// точно, без пустого места внизу. getCurrentWindow/LogicalSize берутся из
+// глобального бандла @tauri-apps/api (withGlobalTauri: true — сборщика нет,
+// это тот же API, что @tauri-apps/api/window + @tauri-apps/api/dpi).
+let fitScheduled = false;
+let lastFitHeight = 0;
+
+function fitWindowToContent() {
+  const box = $("command-box");
+  const t = window.__TAURI__;
+  if (!box || !t?.window?.getCurrentWindow || !t?.dpi?.LogicalSize) return;
+  if (fitScheduled) return; // всплеск изменений — один пересчёт на кадр
+  fitScheduled = true;
+  requestAnimationFrame(async () => {
+    fitScheduled = false;
+    try {
+      const win = t.window.getCurrentWindow();
+      const scale = (await win.scaleFactor()) || 1;
+      const outer = await win.outerSize(); // PhysicalSize
+      const width = Math.round(outer.width / scale);
+      // Панель + поля вокруг неё (по 8px margin у .command-box).
+      const content = Math.ceil(box.getBoundingClientRect().height) + 16;
+      // Окно не должно уезжать за экран: потолок — доступная высота.
+      const max = Math.max(200, (window.screen?.availHeight || 1080) - 16);
+      const height = Math.min(Math.max(content, 120), max);
+      if (Math.abs(height - lastFitHeight) < 2) return; // без петель ресайза
+      lastFitHeight = height;
+      await win.setSize(new t.dpi.LogicalSize(width, height));
+    } catch (err) {
+      console.warn("fitWindow:", err);
+    }
+  });
+}
+
+function bindAutoFit() {
+  if (IS_OVERLAY) return;
+  const box = $("command-box");
+  // Любое изменение контента (появление/скрытие «Now», баннера ошибки,
+  // рост таймлайна) меняет размер панели — окно подстраивается. Модалки
+  // (consent/confirm) — position:fixed, высоту контента не меняют.
+  if (box && typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(fitWindowToContent).observe(box);
+  }
+  window.addEventListener("load", fitWindowToContent);
+  if (document.fonts?.ready) document.fonts.ready.then(fitWindowToContent);
+  fitWindowToContent();
+}
+
+// ── плашка ошибки (сбой start_brain / send_task) ───────────────────────────
+// Компактный баннер под полем ввода: вместо голого «brain: not running» в
+// футере сразу видно причину (не найден Python, нет API-ключа, brain не
+// запущен) и кнопку «Открыть диагностику».
+function showErrorPlate(text) {
+  const plate = $("error-banner");
+  if (!plate) return;
+  const msg = $("error-text");
+  if (msg) msg.textContent = String(text || "Неизвестная ошибка");
+  plate.hidden = false;
+  fitWindowToContent(); // плашка меняет высоту контента
+}
+
+function hideErrorPlate() {
+  const plate = $("error-banner");
+  if (!plate || plate.hidden) return;
+  plate.hidden = true;
+  fitWindowToContent();
+}
+
+function openDiagnostics() {
+  if (!tauri) return;
+  // Окно «Настройки и диагностика» → вкладка «Диагностика» (run_doctor).
+  tauri.core
+    .invoke("show_window", { label: "settings", tab: "doctor" })
+    .catch(console.warn);
+}
+
 // ── инициализация ─────────────────────────────────────────
 async function init() {
   if (!tauri) {
@@ -132,13 +210,16 @@ async function sendTask() {
   try {
     await tauri.core.invoke("send_task", { text, mode, targetApp: target });
     input.value = "";
+    hideErrorPlate();
     $("task-card").hidden = false;
     $("task-title").textContent = text;
     startTaskTimer();
     setLabel("Thinking");
   } catch (err) {
     setLabel("Error");
-    addStep("error", String(err));
+    // Причина — в плашку под полем ввода: таймлайн лежит внутри секции
+    // «Now», которая при неудачной отправке остаётся скрытой.
+    showErrorPlate(err);
   }
 }
 
@@ -202,7 +283,11 @@ function bindAgentEvents() {
 
   t.event.listen("agent:error", (e) => {
     setLabel("Error");
-    addStep("error", `${e.payload?.code || "error"}: ${e.payload?.message || ""}`);
+    const text = `${e.payload?.code || "error"}: ${e.payload?.message || ""}`;
+    // Если секция «Now» скрыта, таймлайн невидим — ошибка уходит в плашку
+    // под полем ввода.
+    if ($("task-card")?.hidden) showErrorPlate(text);
+    else addStep("error", text);
   });
 
   t.event.listen("agent:state", (e) => {
@@ -218,6 +303,15 @@ function bindAgentEvents() {
   // не остаётся «not running» до первой поднявшейся сессии.
   t.event.listen("agent:brain", (e) => {
     renderBrainStatus(e.payload);
+    // Brain поднялся — старая ошибка запуска устарела.
+    if (e.payload?.running) hideErrorPlate();
+  });
+
+  // Сбой запуска brain (автозапуск при старте, перезапуск из трея): Rust
+  // шлёт понятный текст (explain_brain_error) — в плашку под полем ввода,
+  // а не только в лог.
+  t.event.listen("agent:brain_error", (e) => {
+    showErrorPlate(e.payload?.message || "Не удалось запустить brain");
   });
 
   // Подтверждения (pill UI — sprint 2; уже показываем с countdown).
@@ -632,6 +726,9 @@ document.addEventListener("DOMContentLoaded", () => {
     return;
   }
   init();
+  bindAutoFit();
+
+  $("error-doctor")?.addEventListener("click", openDiagnostics);
 
   const ask = $("ask-input");
   ask?.addEventListener("keydown", (e) => {

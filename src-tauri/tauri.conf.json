@@ -13,12 +13,14 @@
         "label": "main",
         "title": "Freefall",
         "url": "index.html",
+        "x": 24,
+        "y": 24,
         "width": 384,
         "height": 560,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
-        "resizable": false,
+        "resizable": true,
         "skipTaskbar": true
       },
       {

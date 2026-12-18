@@ -116,6 +116,14 @@ pub fn run() {
                             }
                             Err(e) => {
                                 log::warn!("brain restart: {e}");
+                                // Причина — в Command Box: плашка ошибки под
+                                // полем ввода, а не только «not running» в футере.
+                                let _ = app_handle.emit(
+                                    "agent:brain_error",
+                                    serde_json::json!({
+                                        "message": crate::brain::explain_brain_error(&e)
+                                    }),
+                                );
                                 state.brain.status()
                             }
                         };
@@ -158,6 +166,7 @@ pub fn run() {
             commands::history_clear,
             commands::show_window,
             commands::hide_window,
+            commands::set_window_size,
             commands::list_target_apps,
             commands::overlay_metrics,
             commands::minimize_window,
@@ -291,6 +300,14 @@ pub fn run() {
                         }
                         Err(e) => {
                             log::warn!("brain auto-start: {e}");
+                            // Причина — в Command Box: плашка ошибки под полем
+                            // ввода (explain_brain_error: Python, API-ключ, порт).
+                            let _ = app_handle.emit(
+                                "agent:brain_error",
+                                serde_json::json!({
+                                    "message": crate::brain::explain_brain_error(&e)
+                                }),
+                            );
                             st.brain.status()
                         }
                     };
@@ -366,6 +383,74 @@ mod tests {
                 "window {} has no explicit url",
                 w["label"]
             );
+        }
+    }
+
+    /// The Command Box auto-fits its window height to the content (app.js:
+    /// getCurrentWindow().setSize(LogicalSize)). tao only honours set_size on
+    /// a resizable window — with the fixed height from tauri.conf.json a
+    /// hidden Now section leaves dead space under the panel.
+    #[test]
+    fn the_command_box_window_is_resizable_for_auto_fit() {
+        let text = read_project_file("tauri.conf.json");
+        let config: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let main = config["app"]["windows"]
+            .as_array()
+            .expect("app.windows")
+            .iter()
+            .find(|w| w["label"].as_str() == Some("main"))
+            .expect("main window")
+            .clone();
+        assert_eq!(
+            main["resizable"].as_bool(),
+            Some(true),
+            "setSize from app.js needs a resizable main window"
+        );
+    }
+
+    /// setSize rides `plugin:window|set_size`: core:window:default does not
+    /// include it, so some capability must grant it to the main window —
+    /// otherwise the auto-fit fails silently in the ACL.
+    #[test]
+    fn a_capability_grants_set_size_to_the_command_box() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+        let mut granted = false;
+        for entry in std::fs::read_dir(&dir).expect("capabilities directory") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let value: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).expect("read capability"))
+                    .expect("valid capability json");
+            let targets_main = value["windows"]
+                .as_array()
+                .map(|ws| ws.iter().any(|w| w.as_str() == Some("main")))
+                .unwrap_or(false);
+            let has_set_size = value["permissions"]
+                .as_array()
+                .map(|ps| {
+                    ps.iter()
+                        .any(|p| p.as_str() == Some("core:window:allow-set-size"))
+                })
+                .unwrap_or(false);
+            granted |= targets_main && has_set_size;
+        }
+        assert!(
+            granted,
+            "no capability grants core:window:allow-set-size to the main window"
+        );
+    }
+
+    /// The auto-fit lives in app.js (the only place that knows the content
+    /// height): it must go through the Tauri window API (the global bundle of
+    /// @tauri-apps/api/window — getCurrentWindow + LogicalSize), not guess
+    /// pixels.
+    #[test]
+    fn the_command_box_fits_its_window_to_content_via_tauri() {
+        let text = read_project_file("../src/app.js");
+        for needle in ["getCurrentWindow", "LogicalSize", "setSize"] {
+            assert!(text.contains(needle), "app.js must use {needle}");
         }
     }
 
