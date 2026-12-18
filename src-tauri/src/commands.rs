@@ -8,7 +8,7 @@ use crate::brain::{BrainStatus, BrainSupervisor};
 use crate::config::Config;
 use crate::executor::Mode;
 use crate::protocol::{Envelope, SessionCreate};
-use crate::session::{spawn_event_router, Session};
+use crate::session::{spawn_event_router, RouterTarget, Session};
 use crate::AppState;
 use serde::Serialize;
 use std::sync::Arc;
@@ -63,11 +63,11 @@ fn brain_url(config: &Config) -> String {
     format!("ws://{}:{}/v1/session", config.brain.host, config.brain.port)
 }
 
-/// The session.create for a Sprint 1.2 client: dry-run and guide only
-/// (background acts in sprint 2 with the UIA backend, drive with the consent
-/// UI), full-screen capture, platform windows. The owner handshake fields
-/// stay empty until sprint 4.
-fn build_session_create(mode: &Mode, _config: &Config) -> SessionCreate {
+/// The session.create for the client: dry-run and guide only (background
+/// acts in sprint 2 with the UIA act backend, drive with the consent UI),
+/// full-screen capture, platform windows. The owner handshake fields stay
+/// empty until sprint 4.
+fn build_session_create(mode: &Mode, _config: &Config, target_app: Option<&str>) -> SessionCreate {
     SessionCreate {
         client: Some(format!(
             "freefall-win-gui/{}",
@@ -81,8 +81,10 @@ fn build_session_create(mode: &Mode, _config: &Config) -> SessionCreate {
         input_backend: Some(
             if *mode == Mode::Guide { "none" } else { "dry-run" }.to_string(),
         ),
-        target_app: None,
-        // ax.query/ax.elements/live/voice.out/draw land in later sprints.
+        target_app: target_app.map(str::to_string),
+        // live/voice.out/draw land in later sprints; ax.query/ax.elements
+        // are served from sprint 2.1 (the router answers them regardless —
+        // the capabilities gate only the brain's requests).
         capabilities: vec![],
         drive_consent: None,
         capture: Some("screen".to_string()),
@@ -94,15 +96,32 @@ fn build_session_create(mode: &Mode, _config: &Config) -> SessionCreate {
     }
 }
 
+/// The open apps the Command Box can offer as a binding target.
+#[tauri::command]
+pub fn list_target_apps() -> Result<Vec<crate::winlist::AppEntry>, String> {
+    list_target_apps_impl()
+}
+
+#[cfg(target_os = "windows")]
+fn list_target_apps_impl() -> Result<Vec<crate::winlist::AppEntry>, String> {
+    Ok(crate::winlist::win32::list_apps())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn list_target_apps_impl() -> Result<Vec<crate::winlist::AppEntry>, String> {
+    Err("list_target_apps is Windows-only for now".to_string())
+}
+
 /// Send a task from the Command Box: raise the session when there is none
-/// (connect, start the background capture, spawn the event router), then
-/// enqueue `input.text.append`.
+/// (connect, bind the target app when named, start the background capture,
+/// spawn the event router), then enqueue `input.text.append`.
 #[tauri::command]
 pub async fn send_task(
     state: State<'_, Arc<AppState>>,
     app: tauri::AppHandle,
     text: String,
     mode: Option<String>,
+    target_app: Option<String>,
 ) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err("empty request".to_string());
@@ -119,6 +138,28 @@ pub async fn send_task(
         Some(other) => return Err(format!("unknown mode {other}")),
     };
 
+    // Bind the target app when one is named: pid + start time, refused for
+    // the system hosts (Windows Terminal, ApplicationFrameHost) by
+    // find_target_binding.
+    let named = target_app
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    #[cfg(target_os = "windows")]
+    let router_target = match &named {
+        Some(name) => Some(RouterTarget {
+            binding: crate::winlist::win32::find_target_binding(name)?,
+            name: name.clone(),
+        }),
+        None => None,
+    };
+    #[cfg(not(target_os = "windows"))]
+    let router_target: Option<RouterTarget> = match &named {
+        Some(_) => return Err("target binding is Windows-only for now".to_string()),
+        None => None,
+    };
+
     let arc = state.inner().clone();
     // Reuse the live session or raise a new one. The guard never crosses an
     // await: the handle is cloned out first.
@@ -129,11 +170,12 @@ pub async fn send_task(
             None => {
                 let config = arc.config.lock().map_err(|e| e.to_string())?.clone();
                 let url = brain_url(&config);
-                let create = build_session_create(&mode, &config);
+                let create = build_session_create(&mode, &config, named.as_deref());
+                let (frame_tx, frame_rx) = tokio::sync::mpsc::unbounded_channel();
                 let session = Session::connect(&url, &create).await?;
-                session.start_capture(CAPTURE_INTERVAL).await?;
+                session.start_capture(CAPTURE_INTERVAL, frame_tx).await?;
                 let handle = session.handle();
-                spawn_event_router(app, session, mode);
+                spawn_event_router(app, session, mode, router_target, frame_rx);
                 *arc.session.lock().map_err(|e| e.to_string())? = Some(handle.clone());
                 handle
             }

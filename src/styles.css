@@ -133,6 +133,19 @@ body {
 
 .cb-mode-note { font-size: 11px; color: var(--fg-muted); }
 
+/* ── target binding (sprint 2.1) ────────────────────────── */
+.cb-target-input {
+  width: 100%;
+  background: var(--bg-card);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  color: var(--fg);
+  font-size: 12px;
+  padding: 6px 10px;
+  outline: none;
+}
+.cb-target-input::placeholder { color: var(--fg-muted); }
+
 /* ── task card ──────────────────────────────────────────── */
 .cb-task {
   background: var(--bg-card);

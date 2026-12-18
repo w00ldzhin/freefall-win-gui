@@ -47,6 +47,21 @@
     </section>
     <p class="cb-mode-note" id="mode-note">Показывает, что делалось бы. Ничего не нажимается.</p>
 
+    <!-- Цель привязки (sprint 2.1): список открытых окон из list_target_apps.
+         Пусто = без target (frontmost-приложение для ax.query). -->
+    <section class="cb-target">
+      <input
+        id="target-input"
+        class="cb-target-input"
+        list="target-apps"
+        placeholder="Target app (optional): e.g. notepad"
+        autocomplete="off"
+        spellcheck="false"
+        aria-label="Target application"
+      />
+      <datalist id="target-apps"></datalist>
+    </section>
+
     <section class="cb-task" id="task-card" hidden>
       <div class="cb-task-head">
         <span class="cb-task-now">Now</span>

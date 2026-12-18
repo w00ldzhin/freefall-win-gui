@@ -9,7 +9,9 @@ pub mod config;
 pub mod executor;
 pub mod protocol;
 pub mod session;
+pub mod uia;
 pub mod winapi;
+pub mod winlist;
 
 use std::sync::{Arc, Mutex};
 
@@ -50,6 +52,7 @@ pub fn run() {
             commands::set_mode,
             commands::stop_task,
             commands::doctor,
+            commands::list_target_apps,
         ])
         .setup(|_app| {
             // TODO(sprint-0):

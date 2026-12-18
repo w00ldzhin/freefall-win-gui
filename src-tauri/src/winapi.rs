@@ -61,6 +61,36 @@ pub fn init() -> Result<(), String> {
     init_com()
 }
 
+/// A COM apartment guard for a thread that may not have one yet (the UIA
+/// reader runs on the blocking pool). Any non-error answer from
+/// CoInitializeEx counts as "the guard owns the apartment" — the blocking
+/// pool thread initializes only through this guard — and is undone on drop.
+/// (Upstream `win::init` treats the result the same way.)
+#[cfg(target_os = "windows")]
+pub struct ComGuard;
+
+#[cfg(target_os = "windows")]
+impl ComGuard {
+    pub fn new() -> Result<Self, String> {
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+        // SAFETY: thread COM initialization on this thread.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_err() {
+            return Err(format!("COM: {}", windows::core::Error::from(hr)));
+        }
+        Ok(Self)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        use windows::Win32::System::Com::CoUninitialize;
+        // SAFETY: this guard initialized the apartment on this thread.
+        unsafe { CoUninitialize() };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

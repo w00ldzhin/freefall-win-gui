@@ -375,6 +375,82 @@ pub struct ErrorEvent {
     pub speech_fallback: Option<bool>,
 }
 
+// ── accessibility (Sprint 2.1: ax.query / ax.result / ax.elements) ─────────
+
+/// One element of the target app (schema `AXElement`). Secure (password)
+/// fields and everything under them are never listed; `enabled` is only
+/// present when meaningful (false = disabled).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AxElement {
+    /// 1-based number in the table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub n: Option<u32>,
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+    /// For an element with no name: its nearest named ancestor (not a window).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ancestor: Option<String>,
+    /// The title and text of the dialog the element sits in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dialog: Option<String>,
+    /// menu | popover | sheet | dialog: the open layer the element sits in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+}
+
+/// The answer to `ax.query` (schema `AXResult`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AxResult {
+    pub query_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    pub elements: Vec<AxElement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Vec<[i64; 4]>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<[u32; 2]>,
+}
+
+/// The element table of a bound target (schema `AXElements`, ≤150 elements).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AxElements {
+    pub table: String,
+    pub frame_seq: u32,
+    pub frame: [u32; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elements: Option<Vec<AxElement>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    /// true: identical to the previous table of this id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unchanged: Option<bool>,
+}
+
+/// The brain asks for an element table (schema `AXQuery`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AxQuery {
+    pub query_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+}
+
 // ── tests: examples from protocol/freefall-protocol.v1.json ────────────────
 
 #[cfg(test)]

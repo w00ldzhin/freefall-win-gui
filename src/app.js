@@ -47,6 +47,9 @@ async function init() {
 
     const status = await tauri.core.invoke("brain_status");
     renderBrainStatus(status);
+    loadTargetApps();
+    // Список целей свежий, когда пользователь готов его выбирать.
+    $("target-input")?.addEventListener("focus", loadTargetApps);
   } catch (err) {
     console.warn("init:", err);
   }
@@ -66,8 +69,9 @@ async function sendTask() {
   const text = input?.value?.trim();
   if (!text || !tauri) return;
   const mode = document.querySelector(".mode-btn[aria-checked='true']")?.dataset.mode || "dry-run";
+  const target = $("target-input")?.value?.trim() || null;
   try {
-    await tauri.core.invoke("send_task", { text, mode });
+    await tauri.core.invoke("send_task", { text, mode, targetApp: target });
     input.value = "";
     $("task-card").hidden = false;
     $("task-title").textContent = text;
@@ -75,6 +79,25 @@ async function sendTask() {
   } catch (err) {
     setLabel("Error");
     addStep("error", String(err));
+  }
+}
+
+// ── список целей привязки (list_target_apps) ──────────────
+async function loadTargetApps() {
+  if (!tauri) return;
+  try {
+    const apps = await tauri.core.invoke("list_target_apps");
+    const list = $("target-apps");
+    if (!list || !Array.isArray(apps)) return;
+    list.innerHTML = "";
+    for (const app of apps) {
+      const opt = document.createElement("option");
+      opt.value = app.name;
+      opt.label = app.title ? `${app.name} — ${app.title}` : app.name;
+      list.appendChild(opt);
+    }
+  } catch (err) {
+    console.warn("list_target_apps:", err);
   }
 }
 
