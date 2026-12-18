@@ -12,6 +12,7 @@
       {
         "label": "main",
         "title": "Freefall",
+        "url": "index.html",
         "width": 384,
         "height": 560,
         "decorations": false,
@@ -23,6 +24,7 @@
       {
         "label": "overlay",
         "title": "Freefall Overlay",
+        "url": "overlay.html",
         "width": 800,
         "height": 600,
         "decorations": false,
@@ -36,6 +38,7 @@
       {
         "label": "settings",
         "title": "Freefall — Настройки и диагностика",
+        "url": "settings.html",
         "width": 800,
         "height": 640,
         "minWidth": 640,

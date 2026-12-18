@@ -57,19 +57,39 @@ pub fn brain_status(state: State<'_, Arc<AppState>>) -> BrainStatus {
     state.brain.status()
 }
 
-#[tauri::command]
-pub async fn start_brain(state: State<'_, Arc<AppState>>) -> Result<BrainStatus, String> {
-    let config = { state.config.lock().map_err(|e| e.to_string())?.clone() };
-    let brain = state.brain.clone();
-    brain.ensure_running(&config, &state.keys).await
+/// Push the brain status to the UI: the Command Box footer follows every
+/// state change (auto-start at launch, the tray's restart, a manual
+/// start/stop) instead of reading it once at init.
+fn emit_brain_status(app: &tauri::AppHandle, status: &BrainStatus) {
+    let _ = app.emit("agent:brain", status);
 }
 
 #[tauri::command]
-pub async fn stop_brain(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+pub async fn start_brain(
+    state: State<'_, Arc<AppState>>,
+    app: tauri::AppHandle,
+) -> Result<BrainStatus, String> {
+    let config = { state.config.lock().map_err(|e| e.to_string())?.clone() };
     let brain = state.brain.clone();
-    tauri::async_runtime::spawn_blocking(move || brain.stop())
+    let status = brain.ensure_running(&config, &state.keys).await?;
+    emit_brain_status(&app, &status);
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn stop_brain(
+    state: State<'_, Arc<AppState>>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let brain = state.brain.clone();
+    let blocking = brain.clone();
+    // The first ? unwraps the join error, the second the stop's own result.
+    tauri::async_runtime::spawn_blocking(move || blocking.stop())
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+    let status = brain.status();
+    emit_brain_status(&app, &status);
+    Ok(())
 }
 
 fn brain_url(config: &Config) -> String {

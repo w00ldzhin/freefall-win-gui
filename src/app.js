@@ -56,6 +56,14 @@ async function init() {
     loadHotkeyChip();
     // Список целей свежий, когда пользователь готов его выбирать.
     $("target-input")?.addEventListener("focus", loadTargetApps);
+    // Статус brain мог измениться вне приложения (ручной freefall serve,
+    // упавший brain): обновляем при возврате фокуса окну.
+    window.addEventListener("focus", () => {
+      tauri.core
+        .invoke("brain_status")
+        .then(renderBrainStatus)
+        .catch(() => {});
+    });
   } catch (err) {
     console.warn("init:", err);
   }
@@ -163,6 +171,13 @@ function bindAgentEvents() {
     if (el && st?.provider) {
       el.textContent = `brain: ${st.brain || "?"} · ${st.provider}`;
     }
+  });
+
+  // Статус brain: автозапуск при старте, перезапуск из трея, ручной
+  // старт/стоп — Rust эмитит agent:brain при каждом изменении, и футер
+  // не остаётся «not running» до первой поднявшейся сессии.
+  t.event.listen("agent:brain", (e) => {
+    renderBrainStatus(e.payload);
   });
 
   // Подтверждения (pill UI — sprint 2; уже показываем с countdown).

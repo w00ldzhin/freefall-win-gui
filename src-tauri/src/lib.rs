@@ -97,7 +97,9 @@ pub fn run() {
                 "settings" => show_settings(app, "settings"),
                 "history" => show_settings(app, "history"),
                 "restart-brain" => {
+                    use tauri::Emitter;
                     let state = state.clone();
+                    let app_handle = app.clone();
                     tauri::async_runtime::spawn(async move {
                         // Stop ours (a no-op for a brain someone else runs),
                         // then raise a fresh one with the current config.
@@ -107,12 +109,18 @@ pub fn run() {
                             .lock()
                             .map(|c| c.clone())
                             .unwrap_or_default();
-                        match state.brain.ensure_running(&config, &state.keys).await {
+                        let status = match state.brain.ensure_running(&config, &state.keys).await {
                             Ok(status) => {
-                                log::info!("brain restarted on port {:?}", status.port)
+                                log::info!("brain restarted on port {:?}", status.port);
+                                status
                             }
-                            Err(e) => log::warn!("brain restart: {e}"),
-                        }
+                            Err(e) => {
+                                log::warn!("brain restart: {e}");
+                                state.brain.status()
+                            }
+                        };
+                        // The footer follows the state change.
+                        let _ = app_handle.emit("agent:brain", &status);
                     });
                 }
                 "quit" => app.exit(0),
@@ -264,8 +272,33 @@ pub fn run() {
                 Err(e) => log::warn!("command box shortcut {command_box:?}: {e}"),
             }
 
+            // Auto-start the brain (spec 7.2): with config.brain.auto_start
+            // the brain is raised at launch — ensure_running attaches to a
+            // Freefall brain someone else runs, starts ours on the first
+            // free port and health-checks it. The status rides agent:brain
+            // for the Command Box footer (the stale "brain: not running"
+            // was the missing auto-start: nothing raised the brain until
+            // the first task, and the footer read the status once at init).
+            if config.brain.auto_start {
+                use tauri::{Emitter, Manager};
+                let st = state.clone();
+                let app_handle = app.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let status = match st.brain.ensure_running(&config, &st.keys).await {
+                        Ok(status) => {
+                            log::info!("brain auto-start: port {:?}", status.port);
+                            status
+                        }
+                        Err(e) => {
+                            log::warn!("brain auto-start: {e}");
+                            st.brain.status()
+                        }
+                    };
+                    let _ = app_handle.emit("agent:brain", &status);
+                });
+            }
+
             // TODO(sprint-0/4):
-            // - start the brain when config.brain.auto_start and nothing listens;
             // - re-register the talk/command-box shortcuts after a settings save
             //   (until then they apply on the next start).
             log::info!("freefall-win-gui started");
@@ -296,5 +329,75 @@ fn show_settings(app: &tauri::AppHandle, tab: &str) {
         );
         let _ = win.show();
         let _ = win.set_focus();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn read_project_file(relative: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    }
+
+    /// Every window must name its own page explicitly. A window without
+    /// `url` falls back to the app's index page (WebviewUrl::default in
+    /// tauri-utils is App("index.html")) — that once made the transparent
+    /// overlay render the whole Command Box: a "ghost" in the screen's
+    /// top-left corner.
+    #[test]
+    fn every_window_loads_its_own_page() {
+        let text = read_project_file("tauri.conf.json");
+        let config: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let windows = config["app"]["windows"].as_array().expect("app.windows");
+        let url_of = |label: &str| {
+            windows
+                .iter()
+                .find(|w| w["label"].as_str() == Some(label))
+                .and_then(|w| w["url"].as_str())
+                .map(str::to_string)
+        };
+        assert_eq!(url_of("main").as_deref(), Some("index.html"));
+        assert_eq!(url_of("overlay").as_deref(), Some("overlay.html"));
+        assert_eq!(url_of("settings").as_deref(), Some("settings.html"));
+        for w in windows {
+            assert!(
+                w["url"].as_str().is_some(),
+                "window {} has no explicit url",
+                w["label"]
+            );
+        }
+    }
+
+    /// The overlay page stays a bare transparent canvas: no Command Box
+    /// markup may ever render in it (the model never sees its own window,
+    /// the user never sees a ghost). The transparency must not depend on
+    /// styles.css loading.
+    #[test]
+    fn the_overlay_page_is_a_bare_transparent_canvas() {
+        let text = read_project_file("../src/overlay.html");
+        let lower = text.to_lowercase();
+        assert!(lower.contains("overlay-canvas"), "the canvas stays");
+        assert!(
+            lower.contains("data-window=\"overlay\""),
+            "app.js keys the overlay branch on it"
+        );
+        assert!(
+            lower.contains("transparent"),
+            "html/body stay transparent even if styles.css fails"
+        );
+        for forbidden in [
+            "command-box",
+            "ask-input",
+            "mode-btn",
+            "task-card",
+            "consent",
+            "btn-",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "overlay.html must not contain {forbidden:?} markup"
+            );
+        }
     }
 }

@@ -5,6 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Freefall Overlay</title>
   <link rel="stylesheet" href="styles.css" />
+  <style>
+    /* Прозрачность не должна зависеть от загрузки styles.css: окно
+       click-through и исключено из захвата, на нём не должно быть
+       никакой видимой разметки (иначе — «призрак» интерфейса). */
+    html, body { background: transparent; margin: 0; }
+  </style>
 </head>
 <body class="theme-dark overlay-body" data-window="overlay">
   <!--
