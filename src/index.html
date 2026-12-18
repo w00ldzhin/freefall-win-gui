@@ -37,7 +37,17 @@
         spellcheck="false"
       />
       <span class="cb-hotkey-chip" id="hotkey-chip" title="Глобальный шорткат Command Box">Ctrl+Space</span>
-      <button class="cb-mic" id="btn-mic" title="Push-to-Talk (hold)" aria-label="Push to talk">🎙</button>
+      <!-- PTT: удержание = запись (ptt_start), отпускание = отправка (ptt_stop).
+           Тот же цикл — глобальный шорткат talk (config.toml, по умолчанию Ctrl+Space).
+           Индикатор: пульсирующая волна + кольцо по уровню громкости (agent:ptt). -->
+      <button
+        class="cb-mic"
+        id="btn-mic"
+        type="button"
+        title="Push-to-Talk: удерживайте для записи, отпустите — отправить"
+        aria-label="Push to talk"
+        aria-pressed="false"
+      ><span class="mic-icon" aria-hidden="true">🎙</span><span class="mic-wave" aria-hidden="true"></span></button>
     </section>
 
     <section class="cb-modes" role="radiogroup" aria-label="Режим исполнения">

@@ -8,12 +8,14 @@ use crate::brain::{BrainStatus, BrainSupervisor};
 use crate::config::Config;
 use crate::executor::Mode;
 use crate::protocol::{Envelope, SessionCreate};
-use crate::session::{spawn_event_router, RouterTarget, Session};
+use crate::session::{spawn_event_router, RouterTarget, Session, SessionHandle};
 use crate::AppState;
 use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::State;
+use tauri::{Emitter, State};
+use tokio::sync::oneshot;
 
 /// Capture tick: at most 4 frames per second. The FrameGate drops the
 /// unchanged ones, and Windows only sends changed frames anyway.
@@ -215,35 +217,41 @@ pub async fn send_task(
     };
 
     let arc = state.inner().clone();
-    // Reuse the live session or raise a new one. The guard never crosses an
-    // await: the handle is cloned out first.
-    let handle = {
-        let existing = arc.session.lock().map_err(|e| e.to_string())?.clone();
-        match existing {
-            Some(handle) => handle,
-            None => {
-                let config = arc.config.lock().map_err(|e| e.to_string())?.clone();
-                let url = brain_url(&config);
-                let create = build_session_create(&mode, &config, named.as_deref());
-                let (frame_tx, frame_rx) =
-                    tokio::sync::mpsc::unbounded_channel::<(u32, u32, u32, Option<[f64; 4]>)>();
-                let session = Session::connect(&url, &create).await?;
-                session
-                    .start_capture(CAPTURE_INTERVAL, frame_tx, router_target.as_ref().map(|t| t.binding))
-                    .await?;
-                let handle = session.handle();
-                spawn_event_router(app, session, mode, router_target, frame_rx);
-                *arc.session.lock().map_err(|e| e.to_string())? = Some(handle.clone());
-                handle
-            }
-        }
-    };
+    let handle = ensure_session(&app, &arc, &mode, router_target).await?;
 
     handle.send_envelope(&Envelope::client(
         "input.text.append",
         serde_json::json!({ "text": text }),
     ))?;
     Ok(())
+}
+
+/// Reuse the live session or raise a new one: connect, start the capture
+/// pipeline, spawn the event router, and remember the handle. The guard
+/// never crosses an await: the handle is cloned out first.
+async fn ensure_session(
+    app: &tauri::AppHandle,
+    arc: &Arc<AppState>,
+    mode: &Mode,
+    target: Option<RouterTarget>,
+) -> Result<SessionHandle, String> {
+    let existing = arc.session.lock().map_err(|e| e.to_string())?.clone();
+    if let Some(handle) = existing {
+        return Ok(handle);
+    }
+    let config = arc.config.lock().map_err(|e| e.to_string())?.clone();
+    let url = brain_url(&config);
+    let create = build_session_create(mode, &config, target.as_ref().map(|t| t.name.as_str()));
+    let (frame_tx, frame_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(u32, u32, u32, Option<[f64; 4]>)>();
+    let session = Session::connect(&url, &create).await?;
+    session
+        .start_capture(CAPTURE_INTERVAL, frame_tx, target.as_ref().map(|t| t.binding))
+        .await?;
+    let handle = session.handle();
+    spawn_event_router(app.clone(), session, *mode, target, frame_rx);
+    *arc.session.lock().map_err(|e| e.to_string())? = Some(handle.clone());
+    Ok(handle)
 }
 
 /// The confirm-pill answer: `confirm.reply` into the live session. The
@@ -284,6 +292,261 @@ pub fn stop_task(state: State<'_, Arc<AppState>>) -> Result<(), String> {
         )),
         None => Err("no active session".to_string()),
     }
+}
+
+// ── push-to-talk (Sprint 3, spec 3.11) ──────────────────────────────────────
+
+/// The push-to-talk recording: one at a time, driven by the talk shortcut
+/// (hold = record, release = send) and the Command Box mic button.
+#[derive(Default)]
+pub struct PttState {
+    /// Bumped on every start claim. A start's error path only releases the
+    /// slot while its own claim is still the latest, so a stale failure can
+    /// never clear a newer recording's state.
+    generation: u64,
+    /// A recording is live, or a start/release is still in flight.
+    busy: bool,
+    /// The release is in progress (mic closing, frames flushing): a new
+    /// press is ignored until it ends, so two recordings never interleave
+    /// on the socket.
+    stopping: bool,
+    /// A release landed while a start was still in flight (session
+    /// connecting, mic opening). The start completes that stop as soon as
+    /// the mic exists, so a quick tap never leaves a recording nobody will
+    /// stop. (If the mic thread ends on its own because the session closed,
+    /// the next release clears `busy` — the state heals itself.)
+    stop_requested: bool,
+    shutdown: Option<Arc<AtomicBool>>,
+    /// Resolves after the mic thread queued its last frame (including the
+    /// flushed tail), so `input.audio.end` goes out last.
+    done: Option<oneshot::Receiver<()>>,
+}
+
+/// Push-to-talk start: raise the session when there is none, open the
+/// microphone on its own thread, and stream kind=2 frames (PCM16 24 kHz
+/// mono, the audio's own `seq`) until [`ptt_stop`]. Idempotent: a second
+/// press while recording (or starting) is a no-op.
+#[tauri::command]
+pub async fn ptt_start(
+    state: State<'_, Arc<AppState>>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let arc = state.inner().clone();
+    ptt_start_impl(app, arc).await
+}
+
+/// The same flow for the global talk shortcut (the handler in lib.rs).
+pub async fn ptt_start_impl(app: tauri::AppHandle, arc: Arc<AppState>) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        ptt_start_windows(app, arc).await
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, arc);
+        Err("microphone capture is Windows-only for now (sprint 3)".to_string())
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn ptt_start_windows(app: tauri::AppHandle, arc: Arc<AppState>) -> Result<(), String> {
+    // Claim the slot before any await: a concurrent start (button + shortcut,
+    // a fast double press) is a no-op, never a second mic thread.
+    let generation = {
+        let mut ptt = arc.ptt.lock().map_err(|e| e.to_string())?;
+        if ptt.busy {
+            return Ok(());
+        }
+        ptt.busy = true;
+        ptt.stopping = false;
+        ptt.stop_requested = false;
+        ptt.generation = ptt.generation.wrapping_add(1);
+        ptt.generation
+    };
+    match start_recording(app.clone(), arc.clone()).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let mut ptt = arc.ptt.lock().map_err(|e| e.to_string())?;
+            if ptt.generation != generation {
+                // A newer claim owns the slot now: this failure is stale,
+                // leave the newer recording's state alone.
+                return Err(e);
+            }
+            // The recording never got going: release the slot (a release
+            // that landed meanwhile found nothing to stop — no frame was
+            // ever sent). A thread still stuck opening the device gets the
+            // shutdown signal too, best effort.
+            if let Some(shutdown) = ptt.shutdown.take() {
+                shutdown.store(true, Ordering::Relaxed);
+            }
+            ptt.done = None; // drop the receiver; the thread's send is a no-op
+            ptt.busy = false;
+            ptt.stopping = false;
+            ptt.stop_requested = false;
+            Err(e)
+        }
+    }
+}
+
+/// The recording flow: session, mic thread, and the hand-off. A release
+/// that lands while this is in flight is completed here (via
+/// `stop_requested`), so the mic never outlives the user's hold.
+#[cfg(target_os = "windows")]
+async fn start_recording(app: tauri::AppHandle, arc: Arc<AppState>) -> Result<(), String> {
+    let config = { arc.config.lock().map_err(|e| e.to_string())?.clone() };
+    let mode = Mode::parse(&config.mode).unwrap_or_default();
+    // Voice rides an ordinary session: raise one when there is none.
+    let handle = ensure_session(&app, &arc, &mode, None).await?;
+
+    let (start_tx, start_rx) = oneshot::channel::<Result<(), String>>();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let task_shutdown = shutdown.clone();
+    let mic_handle = handle.clone();
+    let mic_app = app.clone();
+    let join = std::thread::Builder::new()
+        .name("freefall-mic".to_string())
+        .spawn(move || {
+            let result =
+                crate::audio::run_mic_thread(mic_handle, mic_app, task_shutdown, start_tx, done_tx);
+            if let Err(e) = result {
+                log::warn!("mic thread stopped: {e}");
+            }
+        })
+        .map_err(|e| format!("spawn mic thread: {e}"))?;
+    // Publish the stop handles before waiting on the stream: a release that
+    // lands while the mic opens takes them and stops the recording like any
+    // other release.
+    {
+        let mut ptt = arc.ptt.lock().map_err(|e| e.to_string())?;
+        ptt.shutdown = Some(shutdown);
+        ptt.done = Some(done_rx);
+    }
+
+    // The indicator lights only once the stream is really up — or the caller
+    // learns plainly that the mic failed to open (no device, busy device).
+    let started = tokio::time::timeout(Duration::from_secs(5), start_rx)
+        .await
+        .map_err(|_| "mic: startup timed out".to_string())?
+        .map_err(|_| "mic: startup failed".to_string())?;
+
+    // What the slot looks like now, decided under the lock and then acted on
+    // without holding it (the guard must not cross the await below).
+    enum Outcome {
+        /// The release completed while the mic was opening (it took the stop
+        /// handles, flushed, ended): nothing left to do.
+        Done,
+        /// A release owns the stop in progress: it flushes the tail, sends
+        /// input.audio.end and clears the slot.
+        StopOwned,
+        /// A release landed before the stop handles existed: this start
+        /// completes that stop.
+        StopRequested(Arc<AtomicBool>, oneshot::Receiver<()>),
+        /// The recording is live.
+        Live,
+    }
+    let outcome = {
+        let mut ptt = arc.ptt.lock().map_err(|e| e.to_string())?;
+        if !ptt.busy {
+            Outcome::Done
+        } else if ptt.stopping {
+            Outcome::StopOwned
+        } else if ptt.stop_requested {
+            ptt.stop_requested = false;
+            ptt.stopping = true;
+            Outcome::StopRequested(
+                ptt.shutdown.take().expect("stop handles published above"),
+                ptt.done.take().expect("stop handles published above"),
+            )
+        } else {
+            Outcome::Live
+        }
+    };
+    match outcome {
+        Outcome::Done | Outcome::StopOwned => {
+            drop(join); // detach: the release waits for the thread
+            return Ok(());
+        }
+        Outcome::StopRequested(shutdown, done) => {
+            drop(join);
+            finish_stop(app, arc, Some(shutdown), Some(done)).await;
+            return Ok(());
+        }
+        Outcome::Live => {}
+    }
+    started?;
+    drop(join); // detach: the thread ends on the shutdown signal
+    let _ = app.emit("agent:ptt", serde_json::json!({ "active": true, "level": 0.0 }));
+    Ok(())
+}
+
+/// Push-to-talk stop: close the microphone, wait for every frame (and the
+/// flushed tail) to reach the socket, then send `input.audio.end` (`{}`) —
+/// the brain transcribes what was held (STT) and turns it into a task.
+/// Idempotent: stopping when not recording (or while the release is already
+/// flushing) is a no-op, so the button and the shortcut can both fire.
+#[tauri::command]
+pub async fn ptt_stop(state: State<'_, Arc<AppState>>, app: tauri::AppHandle) -> Result<(), String> {
+    let arc = state.inner().clone();
+    ptt_stop_impl(app, arc).await
+}
+
+/// The same flow for the global talk shortcut (the handler in lib.rs).
+pub async fn ptt_stop_impl(app: tauri::AppHandle, arc: Arc<AppState>) -> Result<(), String> {
+    let (shutdown, done) = {
+        let mut ptt = arc.ptt.lock().map_err(|e| e.to_string())?;
+        if !ptt.busy || ptt.stopping {
+            return Ok(());
+        }
+        if ptt.shutdown.is_none() {
+            // A start is still in flight (session connecting, mic opening):
+            // it completes this stop as soon as the mic exists, so a quick
+            // tap never leaves a recording nobody will stop. (`stopping`
+            // stays false: the start — not a release in flight — owns the
+            // cleanup, and the start's outcome check relies on this.)
+            ptt.stop_requested = true;
+            return Ok(());
+        }
+        ptt.stopping = true;
+        (ptt.shutdown.take(), ptt.done.take())
+    };
+    finish_stop(app, arc, shutdown, done).await;
+    Ok(())
+}
+
+/// The release half: signal the mic, wait for its last frame (including the
+/// flushed tail) to reach the socket, then send `input.audio.end` after it —
+/// the brain transcribes what was held — and reset the indicator and slot.
+async fn finish_stop(
+    app: tauri::AppHandle,
+    arc: Arc<AppState>,
+    shutdown: Option<Arc<AtomicBool>>,
+    done: Option<oneshot::Receiver<()>>,
+) {
+    if let Some(shutdown) = shutdown {
+        shutdown.store(true, Ordering::Relaxed);
+    }
+    // Every kind=2 frame (including the flushed tail) is queued onto the
+    // session socket before input.audio.end: the same channel is FIFO and
+    // the mic thread resolves `done` after its last frame. A stuck device
+    // must not hang the release, so the wait is bounded.
+    if let Some(done) = done {
+        let _ = tokio::time::timeout(Duration::from_secs(5), done).await;
+    }
+    let handle = { arc.session.lock().map(|h| h.clone()).ok().flatten() };
+    if let Some(handle) = handle {
+        if handle
+            .send_envelope(&Envelope::client("input.audio.end", serde_json::json!({})))
+            .is_err()
+        {
+            log::info!("input.audio.end send failed: session closed");
+        }
+    }
+    let _ = app.emit("agent:ptt", serde_json::json!({ "active": false }));
+    let mut ptt = arc.ptt.lock().expect("ptt state poisoned");
+    ptt.busy = false;
+    ptt.stopping = false;
+    ptt.stop_requested = false;
 }
 
 // ── doctor ─────────────────────────────────────────────────────────────────

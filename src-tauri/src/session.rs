@@ -565,7 +565,34 @@ pub fn spawn_event_router(
                             let _ = app.emit("agent:say", event.data);
                         }
                         "error" => {
-                            let _ = app.emit("agent:error", event.data);
+                            let _ = app.emit("agent:error", &event.data);
+                            // speech_fallback: the brain could not transcribe
+                            // (no STT provider configured). Show the user a
+                            // plain hint instead of a bare error (spec 3.11.5;
+                            // on-device transcription is a later sprint).
+                            if event
+                                .data
+                                .get("speech_fallback")
+                                .and_then(|v| v.as_bool())
+                                    == Some(true)
+                            {
+                                let message = event
+                                    .data
+                                    .get("message")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let _ = app.emit(
+                                    "agent:speech_fallback",
+                                    serde_json::json!({
+                                        "code": event.data.get("code").and_then(|v| v.as_str()).unwrap_or("audio"),
+                                        "message": message,
+                                        "hint": format!(
+                                            "Голос недоступен: {message} У brain не настроен STT-провайдер — \
+                                            настройте его в Settings или напишите запрос текстом."
+                                        ),
+                                    }),
+                                );
+                            }
                         }
                         "confirm.request" => {
                             // The UI pill (confirm-pill) shows the countdown

@@ -29,6 +29,10 @@ log = "0.4"
 env_logger = "0.11"
 
 [target.'cfg(windows)'.dependencies]
+# Microphone capture (WASAPI) for the push-to-talk loop (sprint 3). cpal's
+# WASAPI backend hands us the device's mix format at any rate and channel
+# count; audio.rs normalizes it to PCM16 24 kHz mono.
+cpal = "0.16"
 # Pinned exactly like the upstream Windows client (clients/windows/Cargo.toml):
 # 0.62.2, published 2025-10-06, the API the capture port is written against.
 windows = { version = "=0.62.2", features = [

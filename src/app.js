@@ -154,6 +154,20 @@ function bindAgentEvents() {
   t.event.listen("agent:confirm", (e) => {
     if (e.payload) showConfirm(e.payload);
   });
+
+  // PTT-состояние (hold/release): кнопка микрофона и индикатор «Listening»
+  // следуют за бэкендом — нажатие могло прийти с шортката, а не с кнопки.
+  t.event.listen("agent:ptt", (e) => {
+    const p = e.payload || {};
+    setPttUi(Boolean(p.active), p.level);
+  });
+
+  // У brain не настроен STT-провайдер (error.speech_fallback): показать
+  // пользователю понятную подсказку вместо голой ошибки (спецификация 3.11.5).
+  t.event.listen("agent:speech_fallback", (e) => {
+    const p = e.payload || {};
+    addStep("error", p.hint || `Голос недоступен: ${p.message || p.code || "audio"}`);
+  });
 }
 
 // ── таймлайн шагов ────────────────────────────────────────
@@ -262,14 +276,66 @@ function replyConfirm(confirmId, approved) {
   tauri.core.invoke("confirm", { confirmId, approved }).catch(console.warn);
 }
 
-// ── PTT (заглушка UI; запись аудио — sprint-3) ────────────
-function toggleMic() {
+// ── PTT: удержание = запись (ptt_start), отпускание = отправка (ptt_stop) ──
+// Глобальный шорткат talk (Ctrl+Space по умолчанию) управляет теми же
+// командами; событие agent:ptt держит этот UI в синхроне с бэкендом —
+// индикатор горит и от шортката, и от кнопки. Состоянием владеет бэкенд
+// (идемпотентные команды), поэтому фронтенд не хранит свою копию.
+
+function setPttUi(active, level) {
+  const mic = $("btn-mic");
+  if (mic) {
+    mic.classList.toggle("recording", active);
+    mic.setAttribute("aria-pressed", String(active));
+    if (active) mic.style.setProperty("--mic-level", (level ?? 0).toFixed(2));
+  }
+  // Спецификация 4.3: «Listening» показывается, только пока микрофон реально
+  // пишет; после отпускания brain берётся за транскрипт → «Thinking».
+  if (active) setLabel("Listening");
+  else if ($("status-label")?.textContent === "Listening") setLabel("Thinking");
+}
+
+async function pttStart() {
+  if (!tauri) return;
+  try {
+    await tauri.core.invoke("ptt_start");
+  } catch (err) {
+    setLabel("Error");
+    addStep("error", String(err));
+  }
+}
+
+async function pttStop() {
+  // Без гарда по локальному состоянию: при быстром тапе отпускание должно
+  // дойти до бэкенда, даже если индикатор ещё не успел зажечься. Бэкенд
+  // идемпотентен и сам разберётся, записывался ли микрофон.
+  if (!tauri) return;
+  try {
+    await tauri.core.invoke("ptt_stop");
+  } catch (err) {
+    console.warn("ptt_stop:", err);
+  }
+}
+
+function bindMic() {
   const mic = $("btn-mic");
   if (!mic) return;
-  mic.classList.toggle("recording");
-  setLabel(mic.classList.contains("recording") ? "Listening" : "Idle");
-  // TODO(sprint-3): hold/release global shortcut → kind=2 PCM16 24kHz кадры
-  //   → input.audio.end; on-device STT fallback при error.speech_fallback.
+  // Мышь и тач: нажатие — старт, отпускание/увод курсора — стоп.
+  mic.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    pttStart();
+  });
+  mic.addEventListener("mouseleave", () => pttStop());
+  mic.addEventListener("touchstart", (e) => {
+    e.preventDefault();
+    pttStart();
+  }, { passive: false });
+  mic.addEventListener("touchend", () => pttStop());
+  mic.addEventListener("touchcancel", () => pttStop());
+  // Отпускание за пределами кнопки (курсор увели) тоже останавливает запись.
+  window.addEventListener("mouseup", () => pttStop());
+  // Долгое нажатие не должно открывать контекстное меню (touch).
+  mic.addEventListener("contextmenu", (e) => e.preventDefault());
 }
 
 // ── overlay window: aiming indicator + click markers ──────
@@ -389,7 +455,7 @@ document.addEventListener("DOMContentLoaded", () => {
     b.addEventListener("click", () => selectMode(b));
   });
 
-  $("btn-mic")?.addEventListener("click", toggleMic);
+  bindMic();
   $("btn-stop")?.addEventListener("click", () => {
     setLabel("Paused");
     if (tauri) tauri.core.invoke("stop_task").catch(console.warn);

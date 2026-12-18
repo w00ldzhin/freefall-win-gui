@@ -2,6 +2,7 @@
 // are expected. Remove this allow as the wiring lands.
 #![allow(dead_code)]
 
+pub mod audio;
 pub mod brain;
 pub mod capture;
 pub mod commands;
@@ -22,6 +23,9 @@ pub struct AppState {
     /// the first send_task (the router owns the Session itself and drops it
     /// — with the capture pipeline — when the session closes).
     pub session: Mutex<Option<session::SessionHandle>>,
+    /// The push-to-talk recording (Sprint 3): one at a time, driven by the
+    /// talk shortcut and the Command Box mic button.
+    pub ptt: Mutex<commands::PttState>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -31,15 +35,27 @@ pub fn run() {
     // Per-monitor DPI v2: global points are physical pixels, scale 1.
     winapi::init_dpi_awareness();
 
+    // Settings first: the brain and the talk shortcut come from config.toml.
+    let mut config = config::Config::default();
+    if let Some(path) = config::Config::config_path() {
+        match config::Config::load(&path) {
+            Ok(loaded) => config = loaded,
+            Err(e) => log::warn!("config: {e} (using defaults)"),
+        }
+    }
+
     let state = Arc::new(AppState {
-        config: Mutex::new(config::Config::default()),
+        config: Mutex::new(config.clone()),
         brain: Arc::new(brain::BrainSupervisor::new()),
         session: Mutex::new(None),
+        ptt: Mutex::new(commands::PttState::default()),
     });
+
+    let talk = config.shortcuts.talk.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .manage(state)
+        .manage(state.clone())
         .invoke_handler(tauri::generate_handler![
             commands::app_version,
             commands::get_config,
@@ -54,8 +70,10 @@ pub fn run() {
             commands::doctor,
             commands::list_target_apps,
             commands::overlay_metrics,
+            commands::ptt_start,
+            commands::ptt_stop,
         ])
-        .setup(|app| {
+        .setup(move |app| {
             // The overlay window: click-through, kept out of every screen
             // capture (the model never sees its own markers), sized to the
             // primary monitor.
@@ -78,15 +96,46 @@ pub fn run() {
                     ));
                 }
             }
-            // TODO(sprint-0):
-            // - load config.toml into state (config::Config::load);
-            // - register global shortcuts via tauri-plugin-global-shortcut
-            //   (command box: config.shortcuts.command_box;
-            //    push-to-talk hold/release: config.shortcuts.talk);
+
+            // Push-to-talk (spec 3.11): hold = record, release = send. The
+            // shortcut comes from config.toml (default Ctrl+Space); the
+            // Command Box mic button drives the same two commands.
+            use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+            let ptt_state = state.clone();
+            match app.global_shortcut().on_shortcut(
+                talk.as_str(),
+                move |app, _shortcut, event| {
+                    match event.state {
+                        ShortcutState::Pressed => {
+                            let (app, st) = (app.clone(), ptt_state.clone());
+                            tauri::async_runtime::spawn(async move {
+                                if let Err(e) = commands::ptt_start_impl(app, st).await {
+                                    log::warn!("ptt start: {e}");
+                                }
+                            });
+                        }
+                        ShortcutState::Released => {
+                            let (app, st) = (app.clone(), ptt_state.clone());
+                            tauri::async_runtime::spawn(async move {
+                                if let Err(e) = commands::ptt_stop_impl(app, st).await {
+                                    log::warn!("ptt stop: {e}");
+                                }
+                            });
+                        }
+                    }
+                },
+            ) {
+                Ok(()) => log::info!("talk shortcut: {talk}"),
+                Err(e) => log::warn!(
+                    "talk shortcut {talk:?}: {e} (push-to-talk falls back to the mic button)"
+                ),
+            }
+
+            // TODO(sprint-0/4):
+            // - register the command box shortcut (config.shortcuts.command_box);
             // - start the brain when config.brain.auto_start and nothing listens;
             // - tray menu: Open / Settings / History / Doctor / Quit.
             log::info!("freefall-win-gui started");
-            let _ = app;
             Ok(())
         })
         .run(tauri::generate_context!())
