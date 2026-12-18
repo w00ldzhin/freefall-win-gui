@@ -392,8 +392,16 @@ mod tests {
         assert_ne!(token, new_owner_token());
     }
 
+    /// The port tests must not run in parallel: `bind(0)` can hand one test
+    /// the ephemeral port the other just released. CI caught exactly that
+    /// race (port_is_free_detects_listeners failed while
+    /// next_free_port_skips_taken_ports grabbed the released port); the
+    /// assertions are unchanged, the two tests are serialized.
+    static PORT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn next_free_port_skips_taken_ports() {
+        let _guard = PORT_TEST_LOCK.lock().unwrap();
         // Take a port, then ask for the first free one after it.
         let taken_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let taken = taken_listener.local_addr().unwrap().port();
@@ -408,6 +416,7 @@ mod tests {
 
     #[test]
     fn port_is_free_detects_listeners() {
+        let _guard = PORT_TEST_LOCK.lock().unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         assert!(!BrainSupervisor::port_is_free("127.0.0.1", port));
