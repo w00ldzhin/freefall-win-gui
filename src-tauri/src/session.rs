@@ -25,10 +25,11 @@ use crate::executor::{
     check_enabled, check_mode, element_action, is_resting_label, parse, plan_background,
     resolve_element, BackgroundStep, CommandQueue, Executor, Line, Mode, TableStore,
 };
+use crate::history::HistoryTracker;
 use crate::hooks::{Decision, InputArbiter, UserEvent};
 use crate::protocol::{
     AxElement, AxQuery, CommandResult, Commands, Envelope, InputNack, LabelUpdated, MediaHeader,
-    SessionCreate, SessionCreated, WireCommand,
+    SessionCreate, SessionCreated, TaskUpdated, WireCommand,
 };
 use crate::winlist::TargetBinding;
 use futures_util::{SinkExt, StreamExt};
@@ -488,6 +489,11 @@ pub struct RouterContext {
     /// The Stop button's request (UI fallback for Esc×2): the router lets go
     /// of held input and drops the queue. The command itself sends the nack.
     pub ui_stop: Arc<AtomicBool>,
+    /// The task history (sprint 4): the router files finished tasks into it
+    /// (task.updated active → begin, computer.commands → note_commands,
+    /// done/stopped → finish) and closes an unfinished task when the session
+    /// ends.
+    pub history: Arc<HistoryTracker>,
 }
 
 /// Route brain events until the session closes (Sprint 1.2 + 2.1 + 2.2 + 4):
@@ -533,6 +539,7 @@ pub fn spawn_event_router(
         user_events,
         drive_consent,
         ui_stop,
+        history,
     } = ctx;
     let executor = Executor;
     let mut queue = CommandQueue::new();
@@ -626,7 +633,11 @@ pub fn spawn_event_router(
                                     continue;
                                 }
                             };
+                            // History (sprint 4): the batch's lines are the
+                            // task's steps.
+                            let step_count = batch.cmds.len() as u32;
                             queue.push_batch(batch.cmds);
+                            history.note_commands(step_count);
                             if mode == Mode::Drive {
                                 // Drive: the queue is processed
                                 // incrementally at the top of the loop (wait
@@ -729,6 +740,22 @@ pub fn spawn_event_router(
                             }
                         }
                         "task.updated" => {
+                            // History (sprint 4): active begins the record,
+                            // done/stopped files it. An unparseable update
+                            // still reaches the UI.
+                            if let Ok(updated) =
+                                serde_json::from_value::<TaskUpdated>(event.data.clone())
+                            {
+                                match updated.state.as_str() {
+                                    "active" => history.begin(
+                                        &updated.title,
+                                        mode.as_str(),
+                                        target.as_ref().map(|t| t.name.as_str()),
+                                    ),
+                                    "done" | "stopped" => history.finish(&updated.state),
+                                    _ => {}
+                                }
+                            }
                             let _ = app.emit("agent:task", event.data);
                         }
                         "say" => {
@@ -935,6 +962,10 @@ pub fn spawn_event_router(
                 }
             }
         }
+        // The session ended: a task still in flight never reached done/
+        // stopped, so file it as stopped (the history never keeps a phantom
+        // "running").
+        history.finish("stopped");
         log::info!("event router ended: session closed");
     });
 }

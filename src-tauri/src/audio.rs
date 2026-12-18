@@ -325,6 +325,27 @@ impl AudioPipeline {
     }
 }
 
+// ── doctor: microphone availability ─────────────────────────────────────────
+
+/// The default input device's name (the doctor's microphone check, sprint
+/// 4). Err when there is no default input device — text input still works,
+/// the check downgrades to a warning.
+#[cfg(target_os = "windows")]
+pub fn default_input_device_name() -> Result<String, String> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let device = cpal::default_host()
+        .default_input_device()
+        .ok_or_else(|| "no default input device".to_string())?;
+    device
+        .name()
+        .map_err(|e| format!("device name: {e}"))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn default_input_device_name() -> Result<String, String> {
+    Err("microphone check is Windows-only for now".to_string())
+}
+
 // ── Windows microphone capture (WASAPI via cpal) ────────────────────────────
 
 /// Run the push-to-talk capture loop on a dedicated std thread: open the

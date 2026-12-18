@@ -167,6 +167,30 @@ pub fn capture_unavailable(session: Option<u32>, supported: Result<bool, String>
     }
 }
 
+/// The doctor's screen-capture check (sprint 4): is Windows Graphics
+/// Capture supported on this system and is there a monitor to capture? No
+/// capture stream is opened — nothing is captured and the system's capture
+/// border does not light up.
+#[cfg(target_os = "windows")]
+pub fn screen_capture_probe() -> Result<String, String> {
+    use windows::Graphics::Capture::GraphicsCaptureSession;
+    let (width, height) = crate::winapi::primary_monitor_size();
+    if width <= 0 || height <= 0 {
+        return Err("no monitor".to_string());
+    }
+    let supported = GraphicsCaptureSession::IsSupported()
+        .map_err(|e| format!("GraphicsCaptureSession::IsSupported: {}", e.message()))?;
+    if !supported {
+        return Err("Windows Graphics Capture is not available in this session".to_string());
+    }
+    Ok(format!("{width}x{height} (Windows Graphics Capture)"))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn screen_capture_probe() -> Result<String, String> {
+    Err("screen capture check is Windows-only for now".to_string())
+}
+
 // ── Private-mode composite (ported from upstream frame.rs) ─────────────────
 
 /// One captured window of the target: its pixels and where they sit

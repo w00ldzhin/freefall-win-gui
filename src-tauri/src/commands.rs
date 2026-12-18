@@ -4,13 +4,17 @@
 //! task submission, confirmations, doctor. The session itself (session.rs)
 //! is wired in sprint-1; until then task commands report that plainly.
 
-use crate::brain::{new_owner_token, owner_proof, BrainStatus, BrainSupervisor, OwnerRole};
-use crate::config::Config;
+use crate::brain::{
+    self, new_owner_token, owner_proof, BrainStatus, BrainSupervisor, OwnerRole,
+};
+use crate::config::{self, Config};
 use crate::executor::Mode;
+use crate::history::HistoryEntry;
 use crate::protocol::{Envelope, SessionCreate};
 use crate::session::{spawn_event_router, RouterContext, RouterTarget, Session, SessionHandle};
 use crate::AppState;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,12 +36,19 @@ pub fn get_config(state: State<'_, Arc<AppState>>) -> Result<Config, String> {
     Ok(config.clone())
 }
 
+/// Save a settings patch (the Settings window sends only what changed):
+/// merge into the live config, persist config.toml. Any save ends the first
+/// run (the onboarding wizard does not open again).
 #[tauri::command]
-pub fn save_config(state: State<'_, Arc<AppState>>, config: Config) -> Result<(), String> {
+pub fn save_config(state: State<'_, Arc<AppState>>, patch: ConfigPatch) -> Result<(), String> {
+    let updated = {
+        let current = state.config.lock().map_err(|e| e.to_string())?;
+        apply_patch(&current, &patch)
+    };
     let path = Config::config_path().ok_or("config path unknown")?;
-    config.save(&path)?;
-    let mut current = state.config.lock().map_err(|e| e.to_string())?;
-    *current = config;
+    updated.save(&path)?;
+    *state.config.lock().map_err(|e| e.to_string())? = updated;
+    log::info!("config saved");
     Ok(())
 }
 
@@ -50,7 +61,7 @@ pub fn brain_status(state: State<'_, Arc<AppState>>) -> BrainStatus {
 pub async fn start_brain(state: State<'_, Arc<AppState>>) -> Result<BrainStatus, String> {
     let config = { state.config.lock().map_err(|e| e.to_string())?.clone() };
     let brain = state.brain.clone();
-    brain.ensure_running(&config).await
+    brain.ensure_running(&config, &state.keys).await
 }
 
 #[tauri::command]
@@ -120,8 +131,8 @@ pub fn list_target_apps() -> Result<Vec<crate::winlist::AppEntry>, String> {
     list_target_apps_impl()
 }
 
-/// Minimize the Command Box window (the × button). A system tray lands in a
-/// later sprint; until then this minimizes to the taskbar.
+/// Minimize the Command Box window (the × button): the tray icon keeps the
+/// app running (sprint 4 menu: Open / Settings / History / Restart / Quit).
 #[tauri::command]
 pub fn minimize_window(app: tauri::AppHandle) -> Result<(), String> {
     use tauri::Manager;
@@ -182,6 +193,9 @@ pub async fn send_task(
     text: String,
     mode: Option<String>,
     target_app: Option<String>,
+    // History replay (spec 4.6): the request rides `input.text.append`
+    // with `replay: true` — the brain never remembers a replayed task.
+    replay: Option<bool>,
 ) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err("empty request".to_string());
@@ -235,10 +249,11 @@ pub async fn send_task(
     let arc = state.inner().clone();
     let handle = ensure_session(&app, &arc, &mode, router_target).await?;
 
-    handle.send_envelope(&Envelope::client(
-        "input.text.append",
-        serde_json::json!({ "text": text }),
-    ))?;
+    let mut payload = serde_json::json!({ "text": text });
+    if replay.unwrap_or(false) {
+        payload["replay"] = serde_json::json!(true);
+    }
+    handle.send_envelope(&Envelope::client("input.text.append", payload))?;
     Ok(())
 }
 
@@ -309,6 +324,7 @@ async fn ensure_session(
             user_events,
             drive_consent: config.drive_consent,
             ui_stop: arc.ui_stop.clone(),
+            history: arc.history.clone(),
         },
     );
     *arc.session.lock().map_err(|e| e.to_string())? = Some(crate::session::LiveSession {
@@ -653,32 +669,334 @@ async fn finish_stop(
     ptt.stop_requested = false;
 }
 
-// ── doctor ─────────────────────────────────────────────────────────────────
+// ── config patch (sprint 4: the Settings window saves a partial config) ────
 
-#[derive(Debug, Serialize)]
-pub struct LocalServer {
-    pub name: String,
-    pub url: String,
-    pub status: String,
+#[derive(Debug, Default, Deserialize)]
+pub struct ConfigPatch {
+    pub provider: Option<ProviderPatch>,
+    pub shortcuts: Option<ShortcutsPatch>,
+    pub brain: Option<BrainPatch>,
+    pub timeouts: Option<TimeoutsPatch>,
+    pub mode: Option<String>,
+    pub drive_consent: Option<bool>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ProviderPatch {
+    pub name: Option<String>,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ShortcutsPatch {
+    pub command_box: Option<String>,
+    pub talk: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BrainPatch {
+    /// None: leave as is; Some(None): clear the configured path;
+    /// Some(Some(path)): set it.
+    pub python: Option<Option<String>>,
+    pub port: Option<u16>,
+    pub auto_start: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TimeoutsPatch {
+    pub brain_start_secs: Option<u64>,
+}
+
+/// Merge the patch into the current config: fields the patch does not name
+/// stay as they are.
+pub fn apply_patch(base: &Config, patch: &ConfigPatch) -> Config {
+    let mut config = base.clone();
+    if let Some(provider) = &patch.provider {
+        if let Some(name) = &provider.name {
+            config.provider.name = name.trim().to_string();
+        }
+        if let Some(model) = &provider.model {
+            config.provider.model = model.trim().to_string();
+        }
+    }
+    if let Some(shortcuts) = &patch.shortcuts {
+        if let Some(command_box) = &shortcuts.command_box {
+            config.shortcuts.command_box = command_box.trim().to_string();
+        }
+        if let Some(talk) = &shortcuts.talk {
+            config.shortcuts.talk = talk.trim().to_string();
+        }
+    }
+    if let Some(brain) = &patch.brain {
+        // None: leave as is; Some(None): clear; Some(Some(path)): set.
+        if let Some(python) = &brain.python {
+            config.brain.python = python
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if let Some(port) = brain.port {
+            config.brain.port = port;
+        }
+        if let Some(auto_start) = brain.auto_start {
+            config.brain.auto_start = auto_start;
+        }
+    }
+    if let Some(timeouts) = &patch.timeouts {
+        if let Some(brain_start_secs) = timeouts.brain_start_secs {
+            config.timeouts.brain_start_secs = brain_start_secs;
+        }
+    }
+    if let Some(mode) = &patch.mode {
+        // An unknown mode never lands in the config (the Command Box and
+        // set_mode gate the same way).
+        if Mode::parse(mode).is_some() {
+            config.mode = mode.clone();
+        }
+    }
+    if let Some(drive_consent) = patch.drive_consent {
+        config.drive_consent = drive_consent;
+    }
+    config
+}
+
+// ── doctor (sprint 4, spec 4.7) ─────────────────────────────────────────────
+
+/// One doctor item: the UI colours the status dot by `status`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorCheck {
+    /// python | microphone | capture | provider | brain.
+    pub id: String,
+    pub title: String,
+    /// ok | warn | error.
+    pub status: String,
+    pub detail: String,
+    /// What to do about it (the `fixes` list of cli.py::cmd_doctor).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+/// The doctor report: one check per component, never a key, a request text
+/// or anything seen on screen (DiagnosticReport.swift).
 #[derive(Debug, Serialize)]
 pub struct DoctorReport {
+    pub checks: Vec<DoctorCheck>,
+    pub provider: String,
+    pub model: String,
     /// Something listens on the brain port.
     pub brain_listening: bool,
     pub brain_url: String,
-    pub local_servers: Vec<LocalServer>,
+}
+
+/// Everything the doctor checks derive from — collected by `run_doctor`
+/// (TCP port, cpal microphone, WGC probe, keystore, local-server scan), so
+/// the check logic itself stays pure and testable.
+pub struct DoctorFacts {
     pub provider: String,
     pub model: String,
-    /// saved | missing | not-needed (as in DiagnosticReport.swift).
+    /// The resolved Python for freefall-brain; None: none found.
+    pub python: Option<PathBuf>,
+    pub brain_listening: bool,
+    pub brain_auto_start: bool,
+    /// The default microphone (Ok: device name).
+    pub microphone: Result<String, String>,
+    /// Screen capture availability (Ok: description).
+    pub capture: Result<String, String>,
+    /// saved | missing | not-needed (KeyStore::state).
     pub key_state: String,
+    /// (name, "up (N models)" | "answered (no models)" | "down") for the
+    /// local OpenAI-compatible servers (cli.py::_local_servers).
+    pub local_servers: Vec<(String, String)>,
+}
+
+/// One healthy check.
+fn ok_check(id: &str, title: &str, detail: String) -> DoctorCheck {
+    DoctorCheck {
+        id: id.to_string(),
+        title: title.to_string(),
+        status: "ok".to_string(),
+        detail,
+        fix: None,
+    }
+}
+
+/// The check list derived from the facts (cli.py::cmd_doctor: per-component
+/// status + a fixes list). Pure logic — the I/O lives in `run_doctor`.
+pub fn build_doctor_checks(facts: &DoctorFacts) -> Vec<DoctorCheck> {
+    let mut checks = Vec::new();
+
+    // 1. freefall-brain: the Python that runs it.
+    match &facts.python {
+        Some(path) => checks.push(ok_check(
+            "python",
+            "freefall-brain",
+            format!("Python: {}", path.display()),
+        )),
+        None => checks.push(DoctorCheck {
+            id: "python".into(),
+            title: "freefall-brain".into(),
+            status: "error".into(),
+            detail: "python.exe не найден — brain не сможет запуститься".into(),
+            fix: Some(
+                "Укажите путь к python.exe в Настройках → freefall-brain (в MSI-установке это \
+                 brain\\python\\python.exe, либо venv репозитория freefall)."
+                    .into(),
+            ),
+        }),
+    }
+
+    // 2. Microphone (push-to-talk). Absence is not fatal: text works —
+    // the check downgrades to a warning.
+    match &facts.microphone {
+        Ok(name) => checks.push(ok_check("microphone", "Микрофон", format!("Устройство: {name}"))),
+        Err(why) => checks.push(DoctorCheck {
+            id: "microphone".into(),
+            title: "Микрофон".into(),
+            status: "warn".into(),
+            detail: format!("Недоступен ({why}) — голосовой ввод не работает, текстовый работает."),
+            fix: Some(
+                "Подключите микрофон и проверьте устройство ввода в параметрах звука Windows."
+                    .into(),
+            ),
+        }),
+    }
+
+    // 3. Screen capture (the model's eyes).
+    match &facts.capture {
+        Ok(desc) => checks.push(ok_check("capture", "Захват экрана", desc.clone())),
+        Err(why) => checks.push(DoctorCheck {
+            id: "capture".into(),
+            title: "Захват экрана".into(),
+            status: "error".into(),
+            detail: format!("Недоступен: {why} — модель не увидит экран."),
+            fix: Some(
+                "Нужны Windows 10 1903+ и десктоп-сессия с видеодрайвером (удалённая сессия, \
+                 session 0 или блокировка политикой выключают WGC)."
+                    .into(),
+            ),
+        }),
+    }
+
+    // 4. Provider: the key for a cloud provider, the server for a local one.
+    let provider = config::canonical_provider(&facts.provider);
+    let (status, detail, fix) = if provider == "ollama" {
+        match facts
+            .local_servers
+            .iter()
+            .find(|(name, _)| config::canonical_provider(name) == "ollama")
+        {
+            Some((_, server_status)) if server_status.starts_with("up") => (
+                "ok".to_string(),
+                format!("Ollama: {server_status}"),
+                None,
+            ),
+            _ => (
+                "error".to_string(),
+                "Ollama не запущен на http://127.0.0.1:11434".to_string(),
+                Some(
+                    "Запустите Ollama (ollama serve) и скачайте модель (ollama pull …), либо \
+                     выберите облачного провайдера в Настройках."
+                        .into(),
+                ),
+            ),
+        }
+    } else {
+        match facts.key_state.as_str() {
+            "not-needed" => (
+                "ok".to_string(),
+                format!("Провайдер {} — ключ не нужен", facts.provider),
+                None,
+            ),
+            "saved" => (
+                "ok".to_string(),
+                format!(
+                    "Провайдер {} · модель {} · ключ сохранён",
+                    facts.provider, facts.model
+                ),
+                None,
+            ),
+            _ => (
+                "error".to_string(),
+                format!(
+                    "Провайдер {} · модель {} · ключ отсутствует",
+                    facts.provider, facts.model
+                ),
+                Some(
+                    "Введите API-ключ в Настройках → API-ключ (он хранится локально и уходит \
+                     только в окружение процесса brain)."
+                        .into(),
+                ),
+            ),
+        }
+    };
+    checks.push(DoctorCheck {
+        id: "provider".into(),
+        title: "Провайдер".into(),
+        status,
+        detail,
+        fix,
+    });
+
+    // 5. The brain port.
+    if facts.brain_listening {
+        checks.push(ok_check(
+            "brain",
+            "Brain",
+            "слушает на своём порту".into(),
+        ));
+    } else if facts.brain_auto_start {
+        checks.push(DoctorCheck {
+            id: "brain".into(),
+            title: "Brain".into(),
+            status: "warn".into(),
+            detail: "не запущен — поднимется автоматически при первой задаче".into(),
+            fix: Some(
+                "Или запустите его сразу: меню трея → Перезапустить Brain, либо Настройки → \
+                 Brain → Запустить."
+                    .into(),
+            ),
+        });
+    } else {
+        checks.push(DoctorCheck {
+            id: "brain".into(),
+            title: "Brain".into(),
+            status: "error".into(),
+            detail: "не запущен, автостарт выключен".into(),
+            fix: Some(
+                "Включите автостарт в Настройках → Brain или запустите brain вручную \
+                 (freefall serve)."
+                    .into(),
+            ),
+        });
+    }
+
+    checks
+}
+
+/// `python` from PATH (the where.exe probe; None when it is not there).
+fn python_on_path() -> Option<PathBuf> {
+    let output = std::process::Command::new("where.exe")
+        .arg("python")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines()
+        .next()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Diagnostics, mirroring `freefall doctor` (src/freefall/cli.py): the brain
-/// port, local OpenAI-compatible servers, provider and key state. Never holds
-/// a key, a request text or anything seen on screen.
+/// Python, the microphone, the screen capture, the provider (or the local
+/// server) and the brain port. Never holds a key, a request text or anything
+/// seen on screen.
 #[tauri::command]
-pub async fn doctor(state: State<'_, Arc<AppState>>) -> Result<DoctorReport, String> {
+pub async fn run_doctor(state: State<'_, Arc<AppState>>) -> Result<DoctorReport, String> {
     let config = state.config.lock().map(|c| c.clone()).unwrap_or_default();
 
     let brain_listening = !BrainSupervisor::port_is_free(&config.brain.host, config.brain.port);
@@ -687,11 +1005,21 @@ pub async fn doctor(state: State<'_, Arc<AppState>>) -> Result<DoctorReport, Str
         config.brain.host, config.brain.port
     );
 
+    // The brain's Python: configured path, dev tree, or PATH.
+    let python = brain::find_brain_python(&config).or_else(python_on_path);
+
+    // Quick synchronous probes (the doctor runs on demand, not per frame).
+    let microphone = crate::audio::default_input_device_name();
+    let capture = crate::capture::screen_capture_probe();
+
+    // saved | missing | not-needed — never the key itself.
+    let key_state = state.keys.state(&config.provider.name).to_string();
+
+    // Local OpenAI-compatible servers (cli.py::_local_servers).
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(800))
         .build()
         .unwrap_or_default();
-
     let mut local_servers = Vec::new();
     for (name, url, models_path) in [
         ("ollama", "http://127.0.0.1:11434", "/api/tags"),
@@ -716,27 +1044,310 @@ pub async fn doctor(state: State<'_, Arc<AppState>>) -> Result<DoctorReport, Str
             Ok(_) => "answered (no models)".to_string(),
             Err(_) => "down".to_string(),
         };
-        local_servers.push(LocalServer {
-            name: name.to_string(),
-            url: url.to_string(),
-            status,
-        });
+        local_servers.push((name.to_string(), status));
     }
 
-    let key_state = match &config.provider.key_env {
-        None => "not-needed".to_string(),
-        Some(var) => match std::env::var(var) {
-            Ok(_) => "saved".to_string(),
-            Err(_) => "missing".to_string(),
-        },
-    };
+    let checks = build_doctor_checks(&DoctorFacts {
+        provider: config.provider.name.clone(),
+        model: config.provider.model.clone(),
+        python,
+        brain_listening,
+        brain_auto_start: config.brain.auto_start,
+        microphone,
+        capture,
+        key_state,
+        local_servers,
+    });
 
     Ok(DoctorReport {
-        brain_listening,
-        brain_url,
-        local_servers,
+        checks,
         provider: config.provider.name,
         model: config.provider.model,
-        key_state,
+        brain_listening,
+        brain_url,
     })
+}
+
+// ── sprint 4: settings, keys, history, windows ──────────────────────────────
+
+/// First run (spec 4.4): no config.toml on disk yet — the onboarding wizard
+/// runs. Any settings save ends it.
+#[tauri::command]
+pub fn first_run() -> bool {
+    match Config::config_path() {
+        Some(path) => config::is_first_run(&path),
+        // No APPDATA/HOME at all: treat it as first run, the wizard degrades
+        // to the plain settings tab.
+        None => true,
+    }
+}
+
+/// Store an API key (secrets.json, apart from config.toml). The value never
+/// reaches the logs — only the provider name does.
+#[tauri::command]
+pub fn set_api_key(state: State<'_, Arc<AppState>>, provider: String, key: String) -> Result<(), String> {
+    let provider = provider.trim().to_string();
+    if !config::PROVIDERS.contains(&provider.as_str()) {
+        return Err(format!("unknown provider {provider}"));
+    }
+    state.keys.set(&provider, &key)?;
+    log::info!("api key: {provider} saved");
+    Ok(())
+}
+
+/// Remove a stored API key.
+#[tauri::command]
+pub fn clear_api_key(state: State<'_, Arc<AppState>>, provider: String) -> Result<(), String> {
+    state.keys.delete(provider.trim())
+}
+
+/// The key state the Settings UI shows: saved | missing | not-needed.
+#[tauri::command]
+pub fn api_key_state(state: State<'_, Arc<AppState>>, provider: String) -> String {
+    state.keys.state(provider.trim()).to_string()
+}
+
+/// Auto-search the brain's Python: the configured path, the dev tree
+/// (upstream-freefall with a venv), the standard install paths.
+#[tauri::command]
+pub fn find_brain_python(state: State<'_, Arc<AppState>>) -> Option<String> {
+    let config = state.config.lock().map(|c| c.clone()).unwrap_or_default();
+    brain::find_brain_python(&config).map(|path| path.to_string_lossy().to_string())
+}
+
+/// The task history (newest first) for the History tab.
+#[tauri::command]
+pub fn history_list(state: State<'_, Arc<AppState>>) -> Vec<HistoryEntry> {
+    state.history.list()
+}
+
+/// Drop the whole task history.
+#[tauri::command]
+pub fn history_clear(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.history.clear();
+    Ok(())
+}
+
+/// Show a window (the tray menu, the Command Box gear): the settings window
+/// also receives the tab to switch to (`settings` / `history` / `doctor`).
+#[tauri::command]
+pub fn show_window(
+    app: tauri::AppHandle,
+    label: String,
+    tab: Option<String>,
+) -> Result<(), String> {
+    use tauri::Manager;
+    let win = app
+        .get_webview_window(&label)
+        .ok_or_else(|| format!("no window {label}"))?;
+    if let Some(tab) = tab {
+        let _ = win.emit("settings:tab", serde_json::json!({ "tab": tab }));
+    }
+    win.show().map_err(|e| e.to_string())?;
+    win.set_focus().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Hide a window (the wizard's "Close"): the settings window hides instead of
+/// closing, so reopening is instant.
+#[tauri::command]
+pub fn hide_window(app: tauri::AppHandle, label: String) -> Result<(), String> {
+    use tauri::Manager;
+    let win = app
+        .get_webview_window(&label)
+        .ok_or_else(|| format!("no window {label}"))?;
+    win.hide().map_err(|e| e.to_string())
+}
+
+// ── tests (sprint 4: config patch + doctor checks) ─────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── config patch ────────────────────────────────────────────────────────
+
+    #[test]
+    fn patch_changes_provider_model_and_shortcuts() {
+        let base = Config::default();
+        let patch: ConfigPatch = serde_json::from_value(serde_json::json!({
+            "provider": { "name": "openai", "model": "gpt-5.2" },
+            "shortcuts": { "command_box": "Ctrl+Alt+F", "talk": "Ctrl+Space" },
+        }))
+        .unwrap();
+        let config = apply_patch(&base, &patch);
+        assert_eq!(config.provider.name, "openai");
+        assert_eq!(config.provider.model, "gpt-5.2");
+        assert_eq!(config.shortcuts.command_box, "Ctrl+Alt+F");
+        assert_eq!(config.shortcuts.talk, "Ctrl+Space");
+    }
+
+    #[test]
+    fn patch_keeps_what_it_does_not_name() {
+        let base = Config::default();
+        let patch: ConfigPatch = serde_json::from_value(serde_json::json!({ "mode": "guide" }))
+            .unwrap();
+        let config = apply_patch(&base, &patch);
+        assert_eq!(config.mode, "guide");
+        assert_eq!(config.provider.name, base.provider.name);
+        assert_eq!(config.brain.port, base.brain.port);
+        assert_eq!(config.drive_consent, base.drive_consent);
+    }
+
+    #[test]
+    fn patch_sets_brain_python_timeout_and_consent() {
+        let base = Config::default();
+        let patch: ConfigPatch = serde_json::from_value(serde_json::json!({
+            "brain": { "python": "C:\\brain\\python.exe" },
+            "timeouts": { "brain_start_secs": 30 },
+            "drive_consent": true,
+        }))
+        .unwrap();
+        let config = apply_patch(&base, &patch);
+        assert_eq!(config.brain.python.as_deref(), Some("C:\\brain\\python.exe"));
+        assert_eq!(config.timeouts.brain_start_secs, 30);
+        assert!(config.drive_consent);
+    }
+
+    // ── doctor checks ───────────────────────────────────────────────────────
+
+    fn ok_facts() -> DoctorFacts {
+        DoctorFacts {
+            provider: "fake".into(),
+            model: "demo".into(),
+            python: Some(PathBuf::from("C:\\brain\\python.exe")),
+            brain_listening: true,
+            brain_auto_start: true,
+            microphone: Ok("Realtek Audio".into()),
+            capture: Ok("1920x1080".into()),
+            key_state: "not-needed".into(),
+            local_servers: Vec::new(),
+        }
+    }
+
+    fn check<'a>(checks: &'a [DoctorCheck], id: &str) -> &'a DoctorCheck {
+        checks
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("no check {id}"))
+    }
+
+    #[test]
+    fn checks_cover_every_component_with_valid_statuses() {
+        let checks = build_doctor_checks(&ok_facts());
+        for id in ["python", "microphone", "capture", "provider", "brain"] {
+            let c = check(&checks, id);
+            assert!(
+                ["ok", "warn", "error"].contains(&c.status.as_str()),
+                "{}: {}",
+                c.id,
+                c.status
+            );
+            assert!(!c.title.is_empty());
+            assert!(!c.detail.is_empty());
+        }
+        // Everything is healthy in ok_facts.
+        for c in &checks {
+            assert_eq!(c.status, "ok", "{}", c.id);
+        }
+    }
+
+    #[test]
+    fn a_missing_provider_key_is_an_error_with_a_fix() {
+        let mut facts = ok_facts();
+        facts.provider = "openai".into();
+        facts.model = "gpt-5.2".into();
+        facts.key_state = "missing".into();
+        let checks = build_doctor_checks(&facts);
+        let provider = check(&checks, "provider");
+        assert_eq!(provider.status, "error");
+        assert!(provider.fix.is_some(), "the report says what to do");
+    }
+
+    #[test]
+    fn a_saved_key_and_a_running_ollama_are_ok() {
+        let mut facts = ok_facts();
+        facts.provider = "openai".into();
+        facts.key_state = "saved".into();
+        let checks = build_doctor_checks(&facts);
+        assert_eq!(check(&checks, "provider").status, "ok");
+
+        let mut facts = ok_facts();
+        facts.provider = "ollama".into();
+        facts.key_state = "not-needed".into();
+        facts.local_servers = vec![("ollama".to_string(), "up (2 models)".to_string())];
+        let checks = build_doctor_checks(&facts);
+        let provider = check(&checks, "provider");
+        assert_eq!(provider.status, "ok");
+        assert!(provider.detail.contains("2 models"), "{}", provider.detail);
+    }
+
+    #[test]
+    fn a_down_ollama_is_an_error() {
+        let mut facts = ok_facts();
+        facts.provider = "ollama".into();
+        facts.key_state = "not-needed".into();
+        facts.local_servers = vec![("ollama".to_string(), "down".to_string())];
+        let checks = build_doctor_checks(&facts);
+        let provider = check(&checks, "provider");
+        assert_eq!(provider.status, "error");
+        assert!(provider.fix.is_some());
+    }
+
+    #[test]
+    fn a_missing_microphone_warns_but_text_still_works() {
+        let mut facts = ok_facts();
+        facts.microphone = Err("no default input device".into());
+        let checks = build_doctor_checks(&facts);
+        let mic = check(&checks, "microphone");
+        assert_eq!(mic.status, "warn");
+        assert!(mic.fix.is_some());
+    }
+
+    #[test]
+    fn a_broken_screen_capture_is_an_error() {
+        let mut facts = ok_facts();
+        facts.capture = Err("WGC unsupported".into());
+        let checks = build_doctor_checks(&facts);
+        let cap = check(&checks, "capture");
+        assert_eq!(cap.status, "error");
+        assert!(cap.fix.is_some());
+    }
+
+    #[test]
+    fn a_stopped_brain_warns_with_auto_start_and_fails_without_it() {
+        let mut facts = ok_facts();
+        facts.brain_listening = false;
+        facts.brain_auto_start = true;
+        let checks = build_doctor_checks(&facts);
+        assert_eq!(check(&checks, "brain").status, "warn");
+        facts.brain_auto_start = false;
+        let checks = build_doctor_checks(&facts);
+        let brain = check(&checks, "brain");
+        assert_eq!(brain.status, "error");
+        assert!(brain.fix.is_some());
+    }
+
+    #[test]
+    fn the_report_serializes_to_the_ui_contract() {
+        let report = DoctorReport {
+            checks: vec![DoctorCheck {
+                id: "microphone".into(),
+                title: "Микрофон".into(),
+                status: "ok".into(),
+                detail: "Realtek".into(),
+                fix: None,
+            }],
+            provider: "fake".into(),
+            model: "demo".into(),
+            brain_listening: false,
+            brain_url: "ws://127.0.0.1:8765/v1/session".into(),
+        };
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["checks"][0]["id"], "microphone");
+        assert_eq!(value["checks"][0]["status"], "ok");
+        assert!(value["checks"][0].get("fix").is_none(), "fix is omitted when None");
+        assert_eq!(value["provider"], "fake");
+        assert_eq!(value["brain_url"], "ws://127.0.0.1:8765/v1/session");
+    }
 }

@@ -32,6 +32,17 @@
         "skipTaskbar": true,
         "focusable": false,
         "visible": true
+      },
+      {
+        "label": "settings",
+        "title": "Freefall — Настройки и диагностика",
+        "width": 800,
+        "height": 640,
+        "minWidth": 640,
+        "minHeight": 480,
+        "visible": false,
+        "resizable": true,
+        "center": true
       }
     ],
     "security": {

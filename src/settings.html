@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Freefall — Настройки</title>
+  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="settings.css" />
+</head>
+<body class="theme-dark">
+  <!--
+    Окно «Настройки и диагностика» (sprint 4, спека 3.11/4.4/4.5/4.6/4.7).
+    Четыре вкладки: Настройки (провайдер/модель/ключ/freefall-brain/шорткаты/
+    таймауты/consent), Первый запуск (мастер из 3 шагов при first_run),
+    История (повтор/очистка), Диагностика (doctor по пунктам).
+    Референсы: SettingsView.swift, OnboardingView.swift, HistoryView.swift,
+    cli.py::cmd_doctor.
+  -->
+  <div class="settings-shell">
+    <nav class="settings-tabs" role="tablist" aria-label="Разделы настроек">
+      <button class="tab-btn" data-tab="settings" role="tab" aria-selected="true">Настройки</button>
+      <button class="tab-btn" data-tab="onboarding" role="tab" aria-selected="false" hidden>Первый запуск</button>
+      <button class="tab-btn" data-tab="history" role="tab" aria-selected="false">История</button>
+      <button class="tab-btn" data-tab="doctor" role="tab" aria-selected="false">Диагностика</button>
+    </nav>
+
+    <main class="settings-main">
+      <!-- ── Настройки ─────────────────────────────────────────────── -->
+      <section id="tab-settings" class="tab-panel" role="tabpanel">
+        <h2>Провайдер и модель</h2>
+        <div class="field-row">
+          <label for="set-provider">Провайдер</label>
+          <select id="set-provider">
+            <option value="fake">Demo (fake) — сценарий, только dry-run, без ключа</option>
+            <option value="openai">OpenAI</option>
+            <option value="gemini">Gemini</option>
+            <option value="deepseek">DeepSeek</option>
+            <option value="openrouter">OpenRouter</option>
+            <option value="ollama">Ollama (локально, без ключа)</option>
+          </select>
+        </div>
+        <div class="field-row">
+          <label for="set-model">Модель</label>
+          <input id="set-model" type="text" placeholder="например gpt-5.2" autocomplete="off" spellcheck="false" />
+        </div>
+
+        <div id="key-block">
+          <div class="field-row">
+            <label for="set-api-key">API-ключ</label>
+            <div class="key-row">
+              <input id="set-api-key" type="password" placeholder="sk-…" autocomplete="off" spellcheck="false" />
+              <button id="toggle-key" class="btn-icon" title="Показать/скрыть" aria-label="Показать или скрыть ключ">👁</button>
+              <button id="save-key" class="btn">Сохранить ключ</button>
+              <button id="clear-key" class="btn btn-ghost">Удалить</button>
+            </div>
+          </div>
+          <p id="key-state" class="hint">—</p>
+          <p class="hint">
+            Ключ хранится локально (%APPDATA%\freefall-win-gui\secrets.json, отдельно от
+            config.toml) и передаётся только окружению процесса brain. В логах и
+            отчётах — никогда.
+          </p>
+        </div>
+
+        <h2>freefall-brain</h2>
+        <div class="field-row">
+          <label for="set-python">Python (путь к python.exe)</label>
+          <div class="key-row">
+            <input id="set-python" type="text" placeholder="авто: PATH или venv репозитория freefall" autocomplete="off" spellcheck="false" />
+            <button id="find-python" class="btn">Найти</button>
+          </div>
+        </div>
+        <div class="field-row">
+          <label for="set-auto-start"><input id="set-auto-start" type="checkbox" /> Запускать brain автоматически</label>
+        </div>
+
+        <h2>Горячие клавиши</h2>
+        <div class="field-row">
+          <label for="set-cmd-shortcut">Command Box</label>
+          <input id="set-cmd-shortcut" type="text" placeholder="Ctrl+Shift+Space" autocomplete="off" spellcheck="false" />
+        </div>
+        <div class="field-row">
+          <label for="set-talk-shortcut">Push-to-Talk (удержание)</label>
+          <input id="set-talk-shortcut" type="text" placeholder="Ctrl+Space" autocomplete="off" spellcheck="false" />
+        </div>
+        <p class="hint">Формат: Ctrl+Shift+Space. Новые шорткаты вступят в силу после перезапуска приложения.</p>
+
+        <h2>Таймауты</h2>
+        <div class="field-row">
+          <label for="set-timeout">Запуск brain, секунд</label>
+          <input id="set-timeout" type="number" min="5" max="600" step="5" />
+        </div>
+
+        <h2>Безопасность</h2>
+        <div class="field-row">
+          <label>Согласие Drive</label>
+          <div class="key-row">
+            <span id="consent-state" class="hint">—</span>
+            <button id="reset-consent" class="btn btn-ghost">Сбросить согласие Drive</button>
+          </div>
+        </div>
+
+        <div class="settings-actions">
+          <button id="save-settings" class="btn btn-primary">Сохранить</button>
+          <span id="settings-status" class="hint" role="status"></span>
+        </div>
+      </section>
+
+      <!-- ── Онбординг / первый запуск (спека 4.4) ─────────────────── -->
+      <section id="tab-onboarding" class="tab-panel" role="tabpanel" hidden>
+        <div class="wizard">
+          <ol class="wizard-steps" id="wizard-steps">
+            <li data-step="1" class="active">1. Провайдер</li>
+            <li data-step="2">2. Проверка</li>
+            <li data-step="3">3. Готово</li>
+          </ol>
+
+          <div id="wizard-step-1" class="wizard-step">
+            <h2>Выберите провайдера и модель</h2>
+            <div class="field-row">
+              <label for="ob-provider">Провайдер</label>
+              <select id="ob-provider">
+                <option value="fake">Demo (fake) — сценарий, только dry-run, без ключа</option>
+                <option value="openai">OpenAI</option>
+                <option value="gemini">Gemini</option>
+                <option value="deepseek">DeepSeek</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="ollama">Ollama (локально, без ключа)</option>
+              </select>
+            </div>
+            <div class="field-row">
+              <label for="ob-model">Модель</label>
+              <input id="ob-model" type="text" placeholder="например gpt-5.2" autocomplete="off" spellcheck="false" />
+            </div>
+            <div class="field-row" id="ob-key-block">
+              <label for="ob-api-key">API-ключ (необязательно на этом шаге)</label>
+              <input id="ob-api-key" type="password" placeholder="sk-…" autocomplete="off" spellcheck="false" />
+            </div>
+            <p class="hint">
+              Ничего не захватывается и не отправляется, пока вы не отправите задачу.
+              Demo работает без ключа и только в dry-run.
+            </p>
+            <div class="settings-actions">
+              <button id="ob-next-1" class="btn btn-primary">Далее</button>
+            </div>
+          </div>
+
+          <div id="wizard-step-2" class="wizard-step" hidden>
+            <h2>Проверка микрофона и экрана</h2>
+            <ul id="ob-doctor-list" class="doctor-list"></ul>
+            <div class="settings-actions">
+              <button id="ob-rerun" class="btn btn-ghost">Обновить</button>
+              <button id="ob-next-2" class="btn btn-primary">Далее</button>
+            </div>
+          </div>
+
+          <div id="wizard-step-3" class="wizard-step" hidden>
+            <h2>Всё готово</h2>
+            <p class="hint">
+              Настройки сохранены. Command Box можно вызвать шорткатом
+              <span id="ob-shortcut-chip" class="cb-hotkey-chip">Ctrl+Shift+Space</span>
+              или из меню системного трея.
+            </p>
+            <div class="settings-actions">
+              <button id="ob-open-box" class="btn btn-primary">Открыть Command Box</button>
+              <button id="ob-finish" class="btn btn-ghost">Закрыть</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── История (спека 4.6) ───────────────────────────────────── -->
+      <section id="tab-history" class="tab-panel" role="tabpanel" hidden>
+        <div class="panel-head">
+          <h2>История задач</h2>
+          <button id="clear-history" class="btn btn-ghost">Очистить историю</button>
+        </div>
+        <p class="hint">Последние 50 выполненных задач. «Повторить» отправляет задачу заново (replay).</p>
+        <ul id="history-list" class="history-list"></ul>
+        <p id="history-empty" class="hint" hidden>Задач пока нет.</p>
+      </section>
+
+      <!-- ── Диагностика (спека 4.7) ───────────────────────────────── -->
+      <section id="tab-doctor" class="tab-panel" role="tabpanel" hidden>
+        <div class="panel-head">
+          <h2>Диагностика</h2>
+          <button id="run-doctor" class="btn btn-primary">Запустить проверку</button>
+        </div>
+        <p class="hint">
+          freefall-brain, микрофон, захват экрана, провайдер (или локальный сервер) и порт
+          brain'а. Отчёт никогда не содержит ключей и текстов задач.
+        </p>
+        <ul id="doctor-list" class="doctor-list"></ul>
+      </section>
+    </main>
+  </div>
+
+  <script src="settings.js"></script>
+</body>
+</html>

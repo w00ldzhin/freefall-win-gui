@@ -1,0 +1,480 @@
+// freefall-win-gui — окно «Настройки и диагностика» (sprint 4).
+// Вкладки: Настройки / Первый запуск (онбординг) / История / Диагностика.
+// Мост — window.__TAURI__ (withGlobalTauri: true), команды src-tauri/src/commands.rs.
+// Референсы: SettingsView.swift, OnboardingView.swift, HistoryView.swift,
+// cli.py::cmd_doctor (upstream-freefall).
+
+"use strict";
+
+const tauri = window.__TAURI__ || null;
+
+const $ = (id) => document.getElementById(id);
+
+// Провайдеры, которым нужен API-ключ (ollama — локальный сервер, fake — демо).
+const KEY_PROVIDERS = new Set(["openai", "gemini", "deepseek", "openrouter"]);
+
+// Подсказки модели по умолчанию для каждого провайдера.
+const MODEL_PLACEHOLDERS = {
+  openai: "например gpt-5.2",
+  gemini: "например gemini-2.5-pro",
+  deepseek: "например deepseek-chat",
+  openrouter: "например openai/gpt-5.2",
+  ollama: "имя модели ollama, например llama3.2",
+  fake: "demo",
+};
+
+let config = null; // текущий config (get_config)
+let firstRun = false;
+
+// ── вкладки ────────────────────────────────────────────────
+function selectTab(name) {
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    const selected = btn.dataset.tab === name;
+    btn.setAttribute("aria-selected", String(selected));
+  });
+  document.querySelectorAll(".tab-panel").forEach((panel) => {
+    panel.hidden = panel.id !== `tab-${name}`;
+  });
+  if (name === "history") loadHistory();
+  if (name === "onboarding") startWizard();
+}
+
+function bindTabs() {
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => selectTab(btn.dataset.tab));
+  });
+  // Трей/шестерёнка могут попросить конкретную вкладку (show_window tab).
+  tauri?.event?.listen("settings:tab", (e) => {
+    const tab = e.payload?.tab;
+    if (tab && document.querySelector(`.tab-btn[data-tab="${tab}"]:not([hidden])`)) {
+      selectTab(tab);
+    } else if (tab === "onboarding" && firstRun) {
+      selectTab("onboarding");
+    }
+  });
+}
+
+// ── вкладка «Настройки» ────────────────────────────────────
+function needsKey(provider) {
+  return KEY_PROVIDERS.has(provider);
+}
+
+function applyKeyVisibility() {
+  const provider = $("set-provider")?.value || "fake";
+  const block = $("key-block");
+  if (block) block.style.display = needsKey(provider) ? "" : "none";
+  const model = $("set-model");
+  if (model) model.placeholder = MODEL_PLACEHOLDERS[provider] || "";
+}
+
+async function refreshKeyState() {
+  const provider = $("set-provider")?.value || "fake";
+  const el = $("key-state");
+  if (!el) return;
+  if (!tauri || !needsKey(provider)) {
+    el.textContent = needsKey(provider) ? "" : "Ключ не нужен.";
+    return;
+  }
+  try {
+    const state = await tauri.core.invoke("api_key_state", { provider });
+    el.textContent =
+      state === "saved"
+        ? "Ключ сохранён локально."
+        : state === "missing"
+          ? "Ключ не задан — провайдер не заработает."
+          : state;
+  } catch (err) {
+    console.warn("api_key_state:", err);
+  }
+}
+
+async function loadSettings() {
+  if (!tauri) return;
+  try {
+    config = await tauri.core.invoke("get_config");
+  } catch (err) {
+    console.warn("get_config:", err);
+    return;
+  }
+  if (!config) return;
+  const provider = config.provider?.name || "fake";
+  $("set-provider").value = provider;
+  $("set-model").value = config.provider?.model || "";
+  $("set-python").value = config.brain?.python || "";
+  $("set-auto-start").checked = Boolean(config.brain?.auto_start);
+  $("set-cmd-shortcut").value = config.shortcuts?.command_box || "";
+  $("set-talk-shortcut").value = config.shortcuts?.talk || "";
+  $("set-timeout").value = config.timeouts?.brain_start_secs ?? 60;
+  const consent = $("consent-state");
+  if (consent) {
+    consent.textContent = config.drive_consent
+      ? "дано (Drive разблокирован)"
+      : "не дано (Drive заблокирован)";
+  }
+  applyKeyVisibility();
+  refreshKeyState();
+}
+
+function keyProvider() {
+  return $("set-provider")?.value || "fake";
+}
+
+async function saveKey() {
+  if (!tauri) return;
+  const key = $("set-api-key").value.trim();
+  if (!key) return;
+  try {
+    await tauri.core.invoke("set_api_key", { provider: keyProvider(), key });
+    $("set-api-key").value = "";
+    refreshKeyState();
+    setStatus("Ключ сохранён.");
+  } catch (err) {
+    setStatus(`Не удалось сохранить ключ: ${err}`);
+  }
+}
+
+async function clearKey() {
+  if (!tauri) return;
+  try {
+    await tauri.core.invoke("clear_api_key", { provider: keyProvider() });
+    refreshKeyState();
+    setStatus("Ключ удалён.");
+  } catch (err) {
+    setStatus(`Не удалось удалить ключ: ${err}`);
+  }
+}
+
+async function findPython() {
+  if (!tauri) return;
+  try {
+    const found = await tauri.core.invoke("find_brain_python");
+    if (found) {
+      $("set-python").value = found;
+      setStatus("Python найден.");
+    } else {
+      setStatus(
+        "Не найдено: укажите путь вручную (MSI: brain\\python\\python.exe) или установите freefall-brain."
+      );
+    }
+  } catch (err) {
+    setStatus(`Поиск не удался: ${err}`);
+  }
+}
+
+async function resetConsent() {
+  if (!tauri) return;
+  try {
+    await tauri.core.invoke("set_drive_consent", { granted: false });
+    $("consent-state").textContent = "не дано (Drive заблокирован)";
+    setStatus("Согласие Drive сброшено.");
+  } catch (err) {
+    setStatus(`Не удалось сбросить: ${err}`);
+  }
+}
+
+function setStatus(text) {
+  const el = $("settings-status");
+  if (el) el.textContent = text;
+}
+
+async function saveSettings() {
+  if (!tauri) return;
+  const patch = {
+    provider: {
+      name: $("set-provider").value,
+      model: $("set-model").value.trim(),
+    },
+    brain: {
+      python: $("set-python").value.trim() || null,
+      auto_start: $("set-auto-start").checked,
+    },
+    shortcuts: {
+      command_box: $("set-cmd-shortcut").value.trim(),
+      talk: $("set-talk-shortcut").value.trim(),
+    },
+    timeouts: {
+      brain_start_secs: Number($("set-timeout").value) || 60,
+    },
+  };
+  try {
+    await tauri.core.invoke("save_config", { patch });
+    setStatus("Сохранено.");
+    // Первый запуск завершён: вкладка онбординга больше не нужна.
+    firstRun = false;
+    const obBtn = document.querySelector('.tab-btn[data-tab="onboarding"]');
+    if (obBtn) obBtn.hidden = true;
+  } catch (err) {
+    setStatus(`Не удалось сохранить: ${err}`);
+  }
+}
+
+function bindSettingsTab() {
+  $("set-provider")?.addEventListener("change", () => {
+    applyKeyVisibility();
+    refreshKeyState();
+  });
+  $("toggle-key")?.addEventListener("click", () => {
+    const input = $("set-api-key");
+    if (!input) return;
+    input.type = input.type === "password" ? "text" : "password";
+  });
+  $("save-key")?.addEventListener("click", saveKey);
+  $("clear-key")?.addEventListener("click", clearKey);
+  $("find-python")?.addEventListener("click", findPython);
+  $("reset-consent")?.addEventListener("click", resetConsent);
+  $("save-settings")?.addEventListener("click", saveSettings);
+}
+
+// ── онбординг (спека 4.4: три шага) ────────────────────────
+let wizardStep = 1;
+
+function showWizardStep(step) {
+  wizardStep = step;
+  for (let i = 1; i <= 3; i += 1) {
+    $(`wizard-step-${i}`).hidden = i !== step;
+  }
+  document.querySelectorAll("#wizard-steps li").forEach((li) => {
+    const n = Number(li.dataset.step);
+    li.classList.toggle("active", n === step);
+    li.classList.toggle("done", n < step);
+  });
+}
+
+function startWizard() {
+  // Шаг 1 подставляется текущим конфигом (прерванный онбординг
+  // resume'ится — OnboardingFlow.resume).
+  if (config) {
+    $("ob-provider").value = config.provider?.name || "fake";
+    $("ob-model").value = config.provider?.model || "";
+    $("ob-model").placeholder = MODEL_PLACEHOLDERS[$("ob-provider").value] || "";
+    const chip = $("ob-shortcut-chip");
+    if (chip) chip.textContent = config.shortcuts?.command_box || "Ctrl+Shift+Space";
+  }
+  showWizardStep(wizardStep === 3 ? 1 : wizardStep);
+}
+
+async function wizardNext1() {
+  if (!tauri) return;
+  const provider = $("ob-provider").value;
+  const model = $("ob-model").value.trim();
+  const key = $("ob-api-key").value.trim();
+  try {
+    if (needsKey(provider) && key) {
+      await tauri.core.invoke("set_api_key", { provider, key });
+    }
+    await tauri.core.invoke("save_config", {
+      patch: { provider: { name: provider, model } },
+    });
+    config = await tauri.core.invoke("get_config");
+    firstRun = false;
+    const obBtn = document.querySelector('.tab-btn[data-tab="onboarding"]');
+    if (obBtn) obBtn.hidden = true;
+    showWizardStep(2);
+    runDoctorChecks("ob-doctor-list", ["microphone", "capture", "provider"]);
+  } catch (err) {
+    console.warn("wizard step 1:", err);
+  }
+}
+
+function openCommandBox() {
+  if (!tauri) return;
+  tauri.core.invoke("show_window", { label: "main" }).catch(console.warn);
+}
+
+function bindWizard() {
+  $("ob-next-1")?.addEventListener("click", wizardNext1);
+  $("ob-rerun")?.addEventListener("click", () =>
+    runDoctorChecks("ob-doctor-list", ["microphone", "capture", "provider"])
+  );
+  $("ob-next-2")?.addEventListener("click", () => showWizardStep(3));
+  $("ob-open-box")?.addEventListener("click", openCommandBox);
+  $("ob-finish")?.addEventListener("click", () => {
+    // Окно настроек прячется (а не закрывается) — повторное открытие мгновенно.
+    tauri?.core?.invoke("hide_window", { label: "settings" }).catch(console.warn);
+  });
+  $("ob-provider")?.addEventListener("change", () => {
+    const model = $("ob-model");
+    if (model) model.placeholder = MODEL_PLACEHOLDERS[$("ob-provider").value] || "";
+    const block = $("ob-key-block");
+    if (block) block.style.display = needsKey($("ob-provider").value) ? "" : "none";
+  });
+}
+
+// ── история (спека 4.6) ────────────────────────────────────
+const STATUS_LABELS = {
+  done: "выполнено",
+  stopped: "остановлено",
+  error: "ошибка",
+  running: "выполняется",
+};
+
+function formatWhen(ts) {
+  try {
+    const d = new Date(ts * 1000);
+    return d.toLocaleString("ru-RU", {
+      day: "2-digit",
+      month: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return String(ts);
+  }
+}
+
+async function loadHistory() {
+  const list = $("history-list");
+  const empty = $("history-empty");
+  if (!list || !tauri) return;
+  let entries = [];
+  try {
+    entries = await tauri.core.invoke("history_list");
+  } catch (err) {
+    console.warn("history_list:", err);
+    return;
+  }
+  list.innerHTML = "";
+  if (empty) empty.hidden = entries.length > 0;
+  for (const entry of entries) {
+    const li = document.createElement("li");
+    li.className = "history-item";
+
+    const text = document.createElement("span");
+    text.className = "history-text";
+    text.textContent = entry.text; // textContent: текст задачи не HTML
+    text.title = entry.text;
+
+    const meta = document.createElement("span");
+    meta.className = "history-meta";
+    const target = entry.target_app ? ` · ${entry.target_app}` : "";
+    meta.textContent = `${formatWhen(entry.ts)} · ${entry.mode}${target} · шагов: ${entry.steps}`;
+
+    const status = document.createElement("span");
+    status.className = `history-status ${entry.status}`;
+    status.textContent = STATUS_LABELS[entry.status] || entry.status;
+
+    const replay = document.createElement("button");
+    replay.className = "btn";
+    replay.textContent = "Повторить";
+    replay.addEventListener("click", () => replayTask(entry));
+
+    li.append(text, meta, status, replay);
+    list.appendChild(li);
+  }
+}
+
+async function replayTask(entry) {
+  if (!tauri) return;
+  try {
+    await tauri.core.invoke("send_task", {
+      text: entry.text,
+      mode: entry.mode,
+      targetApp: entry.target_app || null,
+      replay: true,
+    });
+    openCommandBox();
+  } catch (err) {
+    setStatus(`Повтор не удался: ${err}`);
+    selectTab("settings");
+  }
+}
+
+async function clearHistory() {
+  if (!tauri) return;
+  try {
+    await tauri.core.invoke("history_clear");
+    loadHistory();
+  } catch (err) {
+    console.warn("history_clear:", err);
+  }
+}
+
+function bindHistory() {
+  $("clear-history")?.addEventListener("click", clearHistory);
+}
+
+// ── диагностика (спека 4.7) ────────────────────────────────
+function renderDoctorChecks(listEl, report, only) {
+  if (!listEl) return;
+  listEl.innerHTML = "";
+  const checks = (report?.checks || []).filter(
+    (c) => !only || only.includes(c.id)
+  );
+  for (const check of checks) {
+    const li = document.createElement("li");
+    li.className = `doctor-item ${check.status}`;
+
+    const dot = document.createElement("span");
+    dot.className = "doctor-dot";
+
+    const body = document.createElement("div");
+    body.className = "doctor-body";
+
+    const title = document.createElement("div");
+    title.className = "doctor-title";
+    title.textContent = check.title;
+
+    const detail = document.createElement("div");
+    detail.className = "doctor-detail";
+    detail.textContent = check.detail;
+
+    body.append(title, detail);
+    if (check.fix) {
+      const fix = document.createElement("div");
+      fix.className = "doctor-fix";
+      fix.textContent = `Совет: ${check.fix}`;
+      body.appendChild(fix);
+    }
+    li.append(dot, body);
+    listEl.appendChild(li);
+  }
+}
+
+async function runDoctorChecks(listId, only) {
+  const list = $(listId);
+  if (!tauri || !list) return;
+  list.innerHTML = "";
+  const loading = document.createElement("li");
+  loading.className = "hint";
+  loading.textContent = "Проверка…";
+  list.appendChild(loading);
+  try {
+    const report = await tauri.core.invoke("run_doctor");
+    renderDoctorChecks(list, report, only);
+  } catch (err) {
+    list.innerHTML = "";
+    const error = document.createElement("li");
+    error.className = "hint";
+    error.textContent = `Проверка не удалась: ${err}`;
+    list.appendChild(error);
+  }
+}
+
+function bindDoctor() {
+  $("run-doctor")?.addEventListener("click", () => runDoctorChecks("doctor-list"));
+}
+
+// ── инициализация ──────────────────────────────────────────
+async function init() {
+  bindTabs();
+  bindSettingsTab();
+  bindWizard();
+  bindHistory();
+  bindDoctor();
+  if (!tauri) return;
+  try {
+    firstRun = await tauri.core.invoke("first_run");
+  } catch (err) {
+    console.warn("first_run:", err);
+  }
+  await loadSettings();
+  if (firstRun) {
+    // Первый запуск: сразу онбординг (вкладка видима только при first_run).
+    const obBtn = document.querySelector('.tab-btn[data-tab="onboarding"]');
+    if (obBtn) obBtn.hidden = false;
+    if (!$("tab-onboarding").hidden) return;
+    selectTab("onboarding");
+  }
+}
+
+document.addEventListener("DOMContentLoaded", init);

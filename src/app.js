@@ -53,10 +53,24 @@ async function init() {
     renderBrainStatus(status);
     loadTargetApps();
     loadDriveConsent();
+    loadHotkeyChip();
     // Список целей свежий, когда пользователь готов его выбирать.
     $("target-input")?.addEventListener("focus", loadTargetApps);
   } catch (err) {
     console.warn("init:", err);
+  }
+}
+
+// Чип шортката в шапке: глобальный шорткат Command Box из config.toml.
+async function loadHotkeyChip() {
+  if (!tauri) return;
+  try {
+    const config = await tauri.core.invoke("get_config");
+    const chip = $("hotkey-chip");
+    const shortcut = config?.shortcuts?.command_box;
+    if (chip && shortcut) chip.textContent = shortcut;
+  } catch (err) {
+    console.warn("get_config (hotkey chip):", err);
   }
 }
 
@@ -527,7 +541,12 @@ document.addEventListener("DOMContentLoaded", () => {
     if (tauri) tauri.core.invoke("stop_task").catch(console.warn);
   });
   $("btn-settings")?.addEventListener("click", () => {
-    // TODO(sprint-4): окно настроек (провайдеры/модели/голос/шорткаты/privacy)
+    // Окно «Настройки и диагностика» (sprint 4): вкладка «Настройки».
+    if (tauri) {
+      tauri.core
+        .invoke("show_window", { label: "settings", tab: "settings" })
+        .catch(console.warn);
+    }
   });
   $("btn-minimize")?.addEventListener("click", () => {
     if (tauri) tauri.core.invoke("minimize_window").catch(console.warn);

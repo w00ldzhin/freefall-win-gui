@@ -3,7 +3,60 @@
 //! Shortcuts / Privacy) — see docs/WINDOWS_GUI_SPEC.md section 4.5.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// The providers the Settings UI offers. brain.rs maps them onto the
+/// brain's `--provider` specs (`openai:gpt-5.2`, `fake:demo`, ...); the
+/// macOS-style names (Demo, OpenAI, ...) still resolve through the same
+/// lowercasing fallback.
+pub const PROVIDERS: [&str; 6] = ["openai", "gemini", "deepseek", "openrouter", "ollama", "fake"];
+
+/// The provider name in its canonical (lowercase) form: the Settings UI
+/// offers the canonical names; the old macOS-style ones (Demo, OpenAI, ...)
+/// resolve to the same provider.
+pub fn canonical_provider(provider: &str) -> String {
+    provider.trim().to_ascii_lowercase()
+}
+
+/// The environment variable carrying a provider's API key. None: the
+/// provider needs no key (a local server — ollama — or the scripted demo —
+/// fake). Same variable names as `FreefallCore/BrainLaunch.swift::providers`.
+pub fn key_env_for(provider: &str) -> Option<&'static str> {
+    match canonical_provider(provider).as_str() {
+        "openai" => Some("OPENAI_API_KEY"),
+        "gemini" => Some("GEMINI_API_KEY"),
+        "deepseek" => Some("DEEPSEEK_API_KEY"),
+        "openrouter" => Some("OPENROUTER_API_KEY"),
+        "anthropic" => Some("ANTHROPIC_API_KEY"),
+        // ollama, fake, chatgpt, demo, unknown: no key through an env var.
+        _ => None,
+    }
+}
+
+/// A secret for logs and diagnostics: the result never contains the value
+/// (spec 4.7 — a report never holds a key). Up to 8 characters are fully
+/// masked; longer ones keep a 4-character head and tail (enough to tell two
+/// keys apart, not enough to use one).
+pub fn mask_secret(value: &str) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() <= 8 {
+        return "*".repeat(chars.len());
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// First run (spec 4.4): no config.toml on disk yet — the onboarding wizard
+/// runs; saving a config (any settings save) ends it.
+pub fn is_first_run(path: &Path) -> bool {
+    !path.exists()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -17,6 +70,7 @@ pub struct Config {
     /// the real mouse and keyboard. Granted once through the Command Box
     /// consent dialog; drive mode stays refused until then.
     pub drive_consent: bool,
+    pub timeouts: TimeoutsConfig,
 }
 
 impl Default for Config {
@@ -27,7 +81,22 @@ impl Default for Config {
             mode: "dry-run".to_string(),
             shortcuts: ShortcutsConfig::default(),
             drive_consent: false,
+            timeouts: TimeoutsConfig::default(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TimeoutsConfig {
+    /// How long our brain may take to listen, in seconds (brain.rs
+    /// START_WAIT is the 60 s default; the Windows CLI waits the same).
+    pub brain_start_secs: u64,
+}
+
+impl Default for TimeoutsConfig {
+    fn default() -> Self {
+        Self { brain_start_secs: 60 }
     }
 }
 
@@ -65,9 +134,11 @@ pub struct ProviderConfig {
     /// ChatGPT, Demo (fake, scripted, dry-run only).
     pub name: String,
     pub model: String,
-    /// Environment variable holding the API key (e.g. OPENAI_API_KEY).
-    /// Keys are stored in the Windows Credential Manager (DPAPI) from
-    /// sprint-4; until then the environment is the source.
+    /// Legacy: the environment variable holding the API key (e.g.
+    /// OPENAI_API_KEY). Since sprint-4 the key state comes from the
+    /// provider name ([`key_env_for`]) and the keys live in [`KeyStore`]
+    /// (secrets.json), with the environment as the fallback. Kept for
+    /// configs written by earlier builds.
     pub key_env: Option<String>,
 }
 
@@ -118,6 +189,17 @@ impl Config {
         Self::config_dir().map(|dir| dir.join("config.toml"))
     }
 
+    /// The task history file (sprint 4): `%APPDATA%\freefall-win-gui\history.json`.
+    pub fn history_path() -> Option<PathBuf> {
+        Self::config_dir().map(|dir| dir.join("history.json"))
+    }
+
+    /// The API keys file (sprint 4), kept apart from config.toml:
+    /// `%APPDATA%\freefall-win-gui\secrets.json`.
+    pub fn secrets_path() -> Option<PathBuf> {
+        Self::config_dir().map(|dir| dir.join("secrets.json"))
+    }
+
     /// Load, or defaults when the file does not exist yet.
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
         match std::fs::read_to_string(path) {
@@ -129,11 +211,95 @@ impl Config {
 
     pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
         std::fs::write(path, text).map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+/// The API keys (sprint 4): provider → key, stored in
+/// `%APPDATA%\freefall-win-gui\secrets.json` — apart from config.toml, so a
+/// config copy or a bug report never carries a key. The values go into the
+/// child brain's environment only ([`crate::brain`]); logs and diagnostics
+/// see names and [`mask_secret`]ed forms, never values. (The Credential
+/// Manager/DPAPI upgrade is a later sprint, spec 4.5.)
+pub struct KeyStore {
+    path: PathBuf,
+    map: Mutex<HashMap<String, String>>,
+}
+
+impl KeyStore {
+    /// Load the store from `path` (a missing or broken file starts empty).
+    pub fn load(path: PathBuf) -> Self {
+        let map = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<HashMap<String, String>>(&text).ok())
+            .unwrap_or_default();
+        Self {
+            path,
+            map: Mutex::new(map),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn persist(&self, map: &HashMap<String, String>) -> Result<(), String> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
+        }
+        let text = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+        std::fs::write(&self.path, text)
+            .map_err(|e| format!("write {}: {e}", self.path.display()))?;
+        Ok(())
+    }
+
+    /// The stored key for a provider, if any. The provider name is
+    /// canonicalized, so "OpenAI" and "openai" hit the same entry.
+    pub fn get(&self, provider: &str) -> Option<String> {
+        let key = canonical_provider(provider);
+        self.map
+            .lock()
+            .expect("keystore poisoned")
+            .get(&key)
+            .cloned()
+    }
+
+    /// Store a key (non-blank) and persist. Never logs the value.
+    pub fn set(&self, provider: &str, key: &str) -> Result<(), String> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err("empty key".to_string());
+        }
+        let name = canonical_provider(provider);
+        let mut map = self.map.lock().expect("keystore poisoned");
+        map.insert(name, key.to_string());
+        self.persist(&map)
+    }
+
+    /// Remove a stored key and persist.
+    pub fn delete(&self, provider: &str) -> Result<(), String> {
+        let name = canonical_provider(provider);
+        let mut map = self.map.lock().expect("keystore poisoned");
+        map.remove(&name);
+        self.persist(&map)
+    }
+
+    /// The key state a doctor report shows (as in DiagnosticReport.swift):
+    /// saved | missing | not-needed. Local providers and the demo need no
+    /// key at all.
+    pub fn state(&self, provider: &str) -> &'static str {
+        if key_env_for(provider).is_none() {
+            return "not-needed";
+        }
+        if self.get(provider).is_some() {
+            "saved"
+        } else {
+            "missing"
+        }
     }
 }
 
@@ -182,6 +348,90 @@ mod tests {
         let back = Config::load(&path).unwrap();
         assert_eq!(back.brain.port, 8799);
         assert_eq!(back.mode, "background");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // ── sprint 4: first run, providers, keys, masking ──────────────────────
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "freefall-win-gui-sprint4-{name}-{}.toml",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn is_first_run_true_until_the_config_file_exists() {
+        let path = temp_path("first-run");
+        let _ = std::fs::remove_file(&path);
+        // A fresh install: no config.toml — the onboarding wizard runs.
+        assert!(is_first_run(&path));
+        // Saving a config (any settings save) ends the first run.
+        Config::default().save(&path).unwrap();
+        assert!(!is_first_run(&path));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mask_secret_never_contains_the_original() {
+        let long = "sk-live-0123456789abcdef";
+        let masked = mask_secret(long);
+        assert!(!masked.contains(long), "{masked}");
+        assert!(!masked.contains("0123456789abcdef"), "{masked}");
+        let short = mask_secret("abc");
+        assert!(!short.contains("abc"), "{short}");
+        assert_eq!(mask_secret(""), "");
+    }
+
+    #[test]
+    fn key_env_for_maps_the_known_providers() {
+        assert_eq!(key_env_for("openai"), Some("OPENAI_API_KEY"));
+        assert_eq!(key_env_for("gemini"), Some("GEMINI_API_KEY"));
+        assert_eq!(key_env_for("deepseek"), Some("DEEPSEEK_API_KEY"));
+        assert_eq!(key_env_for("openrouter"), Some("OPENROUTER_API_KEY"));
+        // Local server and the scripted demo: no key at all.
+        assert_eq!(key_env_for("ollama"), None);
+        assert_eq!(key_env_for("fake"), None);
+        // Every provider the Settings UI offers resolves one way or the other.
+        for provider in PROVIDERS {
+            let _ = key_env_for(provider);
+        }
+    }
+
+    #[test]
+    fn key_store_round_trip_and_state() {
+        let path = temp_path("secrets");
+        let _ = std::fs::remove_file(&path);
+        let store = KeyStore::load(path.clone());
+        assert_eq!(store.state("openai"), "missing");
+        store.set("openai", "sk-test-123").unwrap();
+        assert_eq!(store.get("openai").as_deref(), Some("sk-test-123"));
+        assert_eq!(store.state("openai"), "saved");
+        // The key survived a reload: it is persisted, not just held in memory.
+        let reloaded = KeyStore::load(path.clone());
+        assert_eq!(reloaded.get("openai").as_deref(), Some("sk-test-123"));
+        store.delete("openai").unwrap();
+        assert_eq!(store.get("openai"), None);
+        assert_eq!(store.state("openai"), "missing");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn local_and_demo_providers_need_no_key() {
+        let path = temp_path("no-key-needed");
+        let _ = std::fs::remove_file(&path);
+        let store = KeyStore::load(path);
+        assert_eq!(store.state("ollama"), "not-needed");
+        assert_eq!(store.state("fake"), "not-needed");
+    }
+
+    #[test]
+    fn an_empty_key_is_refused() {
+        let path = temp_path("empty-key");
+        let _ = std::fs::remove_file(&path);
+        let store = KeyStore::load(path.clone());
+        assert!(store.set("openai", "  ").is_err(), "a blank key is not a key");
+        assert_eq!(store.get("openai"), None);
         let _ = std::fs::remove_file(&path);
     }
 }
