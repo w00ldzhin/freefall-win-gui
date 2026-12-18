@@ -105,6 +105,13 @@
 #base-url-block[hidden],
 #ob-base-url-block[hidden] { display: none; }
 
+/* Загруженные модели: select появляется после успешного GET /models,
+   блок онбординга — только для custom (как и base_url). */
+#set-remote-models[hidden],
+#ob-remote-models[hidden],
+#ob-models-block[hidden] { display: none; }
+.key-row select { flex: 1; min-width: 0; }
+
 .hint {
   font-size: 12px;
   color: var(--fg-muted);

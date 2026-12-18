@@ -14,6 +14,7 @@ use crate::protocol::{Envelope, SessionCreate};
 use crate::session::{spawn_event_router, RouterContext, RouterTarget, Session, SessionHandle};
 use crate::AppState;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -1196,6 +1197,170 @@ pub async fn run_doctor(state: State<'_, Arc<AppState>>) -> Result<DoctorReport,
     })
 }
 
+// ── remote models (custom OpenAI-compatible provider) ───────────────────────
+
+/// One model from the server's `/models` listing, as the Settings UI shows
+/// it: the id a chat-completions call uses, and whether the model sees
+/// screenshots (`supportsVision` on the JS side).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelInfo {
+    pub id: String,
+    pub supports_vision: bool,
+}
+
+/// The `/models` endpoint of a base_url, with the slash joined correctly:
+/// "http://host/v1/" and "http://host/v1" both end at "http://host/v1/models".
+/// An empty or non-http(s) URL is refused — the Settings UI says why.
+pub fn models_endpoint(base_url: &str) -> Result<String, String> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return Err("base_url не задан".to_string());
+    }
+    if !is_http_url(trimmed) {
+        return Err(format!("base_url некорректен: {trimmed}"));
+    }
+    Ok(format!("{}/models", trimmed.trim_end_matches('/')))
+}
+
+/// Does this metadata value mention image input? Providers write modality
+/// lists as arrays (`["text", "image"]`) or as strings (`"text+image"`).
+fn metadata_mentions_image(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Array(items) => items.iter().any(metadata_mentions_image),
+        serde_json::Value::String(text) => text.to_ascii_lowercase().contains("image"),
+        _ => false,
+    }
+}
+
+/// Vision from the provider's metadata, when it returns any:
+/// `capabilities.vision`, `modalities`, `architecture.modality` (+ the
+/// `input_modalities` variant). A model the metadata never marks as
+/// image-capable stays false here — the name heuristic decides after.
+fn metadata_says_vision(model: &serde_json::Value) -> bool {
+    if model.pointer("/capabilities/vision").and_then(serde_json::Value::as_bool) == Some(true) {
+        return true;
+    }
+    [
+        "/modalities",
+        "/architecture/modality",
+        "/architecture/input_modalities",
+    ]
+    .iter()
+    .filter_map(|path| model.pointer(path))
+    .any(metadata_mentions_image)
+}
+
+/// Vision by the model's name (the provider returned no metadata): the names
+/// known to take screenshots — the vl families (qwen2-vl, qwen2.5-vl,
+/// qwen3-vl, nemotron-3.5-super-vl), the GPT/Gemini/Claude lines, and the
+/// open-source VL models (pixtral, llava, minicpm-v). Case-insensitive.
+fn looks_vision_by_name(name: &str) -> bool {
+    const MARKERS: [&str; 17] = [
+        "vl",
+        "vision",
+        "multimodal",
+        "gpt-4o",
+        "gpt-4.1",
+        "gpt-5",
+        "gemini",
+        "claude-3",
+        "claude-4",
+        "qwen2-vl",
+        "qwen2.5-vl",
+        "qwen3-vl",
+        "qwen3.5",
+        "nemotron-3.5-super-vl",
+        "pixtral",
+        "llava",
+        "minicpm-v",
+    ];
+    let name = name.to_ascii_lowercase();
+    MARKERS.iter().any(|marker| name.contains(marker))
+}
+
+/// Parse the server's `/models` answer — OpenAI's `{"data": [...]}` or the
+/// `{"models": [...]}` some servers use — into the list the Settings UI
+/// shows: vision models first, alphabetical within each group. Entries
+/// without an id (and duplicates) are dropped.
+pub fn parse_remote_models(body: &serde_json::Value) -> Vec<RemoteModelInfo> {
+    let entries = body
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| body.get("models").and_then(serde_json::Value::as_array));
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in entries.into_iter().flatten() {
+        // OpenAI names the model `id`; ollama uses `name`.
+        let id = entry
+            .get("id")
+            .or_else(|| entry.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or_default()
+            .to_string();
+        if id.is_empty() || !seen.insert(id.clone()) {
+            continue;
+        }
+        models.push(RemoteModelInfo {
+            supports_vision: metadata_says_vision(entry) || looks_vision_by_name(&id),
+            id,
+        });
+    }
+    // Vision models first (the Settings UI offers them for selection),
+    // alphabetical within each group.
+    models.sort_by(|a, b| {
+        b.supports_vision
+            .cmp(&a.supports_vision)
+            .then_with(|| a.id.to_lowercase().cmp(&b.id.to_lowercase()))
+    });
+    models
+}
+
+/// Load the model list from an OpenAI-compatible server: GET
+/// `<base_url>/models` with `Authorization: Bearer <key>` (the passed key
+/// wins; otherwise the stored "custom" key from KeyStore), 8 s timeout.
+/// The key is optional — a local server runs without one.
+#[tauri::command]
+pub async fn fetch_remote_models(
+    state: State<'_, Arc<AppState>>,
+    base_url: String,
+    api_key: Option<String>,
+) -> Result<Vec<RemoteModelInfo>, String> {
+    let endpoint = models_endpoint(&base_url)?;
+    // The passed key wins (the Settings UI may hold a freshly typed one that
+    // is not saved yet); otherwise the stored "custom" key.
+    let key = api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_string)
+        .or_else(|| state.keys.get("custom"));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|e| format!("http-клиент: {e}"))?;
+    let mut request = client.get(&endpoint);
+    if let Some(key) = key {
+        request = request.bearer_auth(key);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("сервер {endpoint} не отвечает: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("сервер ответил HTTP {}", response.status()));
+    }
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| format!("ответ сервера не разобран как JSON: {e}"))?;
+    let models = parse_remote_models(&body);
+    log::info!("remote models: {} from {endpoint}", models.len());
+    Ok(models)
+}
+
 // ── sprint 4: settings, keys, history, windows ──────────────────────────────
 
 /// First run (spec 4.4): no config.toml on disk yet — the onboarding wizard
@@ -1572,5 +1737,184 @@ mod tests {
         facts.custom_server = None;
         let checks = build_doctor_checks(&facts);
         assert_eq!(check(&checks, "provider").status, "error");
+    }
+
+    // ── remote models (custom OpenAI-compatible /models) ───────────────────
+
+    #[test]
+    fn the_models_endpoint_joins_the_models_path() {
+        // Trailing slashes collapse; surrounding whitespace is trimmed.
+        assert_eq!(
+            models_endpoint("http://127.0.0.1:8080/v1").unwrap(),
+            "http://127.0.0.1:8080/v1/models"
+        );
+        assert_eq!(
+            models_endpoint("http://127.0.0.1:8080/v1/").unwrap(),
+            "http://127.0.0.1:8080/v1/models"
+        );
+        assert_eq!(
+            models_endpoint("https://integrate.api.nvidia.com/v1///").unwrap(),
+            "https://integrate.api.nvidia.com/v1/models"
+        );
+        assert_eq!(
+            models_endpoint("  http://127.0.0.1:1234/v1  ").unwrap(),
+            "http://127.0.0.1:1234/v1/models"
+        );
+    }
+
+    #[test]
+    fn the_models_endpoint_refuses_a_broken_base_url() {
+        assert!(models_endpoint("").is_err(), "empty base_url");
+        assert!(models_endpoint("   ").is_err(), "blank base_url");
+        assert!(models_endpoint("not-a-url").is_err());
+        assert!(models_endpoint("ftp://127.0.0.1:8080/v1").is_err());
+    }
+
+    #[test]
+    fn metadata_marks_vision_when_the_provider_says_so() {
+        // capabilities.vision (bool).
+        let m = serde_json::json!({
+            "id": "acme/hf-7b",
+            "capabilities": { "vision": true },
+        });
+        assert!(metadata_says_vision(&m));
+        // architecture.modality: OpenAI-style "text+image" strings.
+        let m = serde_json::json!({
+            "id": "acme/hf-7b",
+            "architecture": { "modality": "text+image-to-text" },
+        });
+        assert!(metadata_says_vision(&m));
+        // modalities: arrays (and comma strings) naming image input.
+        let m = serde_json::json!({
+            "id": "acme/hf-7b",
+            "modalities": ["text", "image"],
+        });
+        assert!(metadata_says_vision(&m));
+        let m = serde_json::json!({
+            "id": "acme/hf-7b",
+            "modalities": "text,image",
+        });
+        assert!(metadata_says_vision(&m));
+        // Negative: metadata that never mentions image.
+        let m = serde_json::json!({
+            "id": "acme/hf-7b",
+            "architecture": { "modality": "text" },
+            "modalities": ["text"],
+            "capabilities": { "vision": false },
+        });
+        assert!(!metadata_says_vision(&m));
+        // No metadata at all.
+        assert!(!metadata_says_vision(&serde_json::json!({ "id": "acme/hf-7b" })));
+    }
+
+    #[test]
+    fn vision_is_recognized_by_the_model_name() {
+        for name in [
+            "qwen2-vl",
+            "qwen2.5-vl-7b-instruct",
+            "qwen3-vl-plus",
+            "nemotron-3.5-super-vl",
+            "llava-v1.6-mistral",
+            "minicpm-v",
+            "pixtral-large",
+            "gemini-2.5-pro",
+            "claude-3-5-sonnet",
+            "claude-4-opus",
+            "gpt-4o",
+            "gpt-4o-mini",
+            "gpt-4.1-mini",
+            "gpt-5.2",
+            "qwen3.5-32b",
+            "meta-llama/Llama-3.2-11B-Vision",
+            "Qwen2.5-VL-7B", // case-insensitive
+        ] {
+            assert!(looks_vision_by_name(name), "{name} should be vision");
+        }
+        for name in [
+            "llama-3.1-8b-instruct",
+            "deepseek-chat",
+            "text-embedding-3-small",
+            "whisper-1",
+            "bge-m3",
+            "mistral-7b-instruct",
+        ] {
+            assert!(!looks_vision_by_name(name), "{name} is not vision");
+        }
+    }
+
+    #[test]
+    fn parsing_reads_the_openai_data_array_and_sorts_vision_first() {
+        // OpenAI-style {"data": [...]}; NVIDIA NIM answers the same shape.
+        let body = serde_json::json!({
+            "object": "list",
+            "data": [
+                { "id": "whisper-1", "object": "model", "owned_by": "openai" },
+                { "id": "gpt-4o-mini", "object": "model", "owned_by": "openai" },
+                { "id": "text-embedding-3-small", "object": "model", "owned_by": "openai" },
+                { "id": "gpt-4o", "object": "model", "owned_by": "openai" },
+            ],
+        });
+        let models = parse_remote_models(&body);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        // Vision models first (alphabetical), then the rest (alphabetical).
+        assert_eq!(
+            ids,
+            ["gpt-4o", "gpt-4o-mini", "text-embedding-3-small", "whisper-1"]
+        );
+        let vision: Vec<bool> = models.iter().map(|m| m.supports_vision).collect();
+        assert_eq!(vision, [true, true, false, false]);
+    }
+
+    #[test]
+    fn parsing_also_reads_the_models_array_fallback() {
+        // Some servers answer {"models": [...]} instead of {"data": [...]},
+        // and ollama names the model `name`, not `id`.
+        let body = serde_json::json!({
+            "models": [
+                { "name": "llama3.1:8b" },
+                { "name": "qwen2.5-vl:7b" },
+            ],
+        });
+        let models = parse_remote_models(&body);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["qwen2.5-vl:7b", "llama3.1:8b"]);
+        assert!(models[0].supports_vision);
+        assert!(!models[1].supports_vision);
+    }
+
+    #[test]
+    fn parsing_skips_idless_and_duplicate_entries() {
+        let body = serde_json::json!({
+            "data": [
+                { "id": "gpt-4o" },
+                { "id": "gpt-4o" },
+                { "object": "model" },
+                { "id": "  " },
+            ],
+        });
+        let models = parse_remote_models(&body);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "gpt-4o");
+        assert!(models[0].supports_vision);
+    }
+
+    #[test]
+    fn parsing_an_empty_or_broken_body_yields_no_models() {
+        assert!(parse_remote_models(&serde_json::json!({})).is_empty());
+        assert!(
+            parse_remote_models(&serde_json::json!({ "data": "not-an-array" })).is_empty()
+        );
+        assert!(parse_remote_models(&serde_json::json!(null)).is_empty());
+    }
+
+    #[test]
+    fn a_remote_model_serializes_to_the_ui_contract() {
+        let value = serde_json::to_value(RemoteModelInfo {
+            id: "gpt-4o".into(),
+            supports_vision: true,
+        })
+        .unwrap();
+        assert_eq!(value["id"], "gpt-4o");
+        assert_eq!(value["supportsVision"], true);
     }
 }

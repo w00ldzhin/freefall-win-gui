@@ -65,9 +65,21 @@
               <button class="btn btn-ghost preset-btn" data-url="http://127.0.0.1:1234/v1" title="LM Studio">LM Studio</button>
             </div>
           </div>
+          <!-- Модели с OpenAI-совместимого сервера (GET /models): кнопка загрузки,
+               выпадающий список (Vision — доступны, без Vision — disabled) и статус.
+               Имя модели всегда можно ввести вручную в поле «Модель» выше. -->
+          <div class="field-row">
+            <label>Модели сервера</label>
+            <div class="key-row">
+              <button id="load-models" class="btn">Загрузить модели</button>
+              <select id="set-remote-models" hidden></select>
+            </div>
+          </div>
+          <p id="models-status" class="hint" role="status" hidden></p>
           <p class="hint">
             Любой OpenAI-совместимый сервер (/v1/chat/completions). Ключ — опционально:
-            локальный сервер работает и без него.
+            локальный сервер работает и без него. Если сервер не отдаёт /models или
+            имя модели не распознано, введите его вручную в поле «Модель».
           </p>
         </div>
 
@@ -169,6 +181,18 @@
                 autocomplete="off"
                 spellcheck="false"
               />
+            </div>
+            <!-- Модели с OpenAI-совместимого сервера: видны только для custom,
+             как и блок Base URL. Ручной ввод модели остаётся в поле «Модель». -->
+            <div id="ob-models-block" hidden>
+              <div class="field-row">
+                <label>Модели сервера</label>
+                <div class="key-row">
+                  <button id="ob-load-models" class="btn">Загрузить модели</button>
+                  <select id="ob-remote-models" hidden></select>
+                </div>
+              </div>
+              <p id="ob-models-status" class="hint" role="status" hidden></p>
             </div>
             <div class="field-row" id="ob-key-block">
               <label for="ob-api-key">API-ключ (необязательно на этом шаге)</label>

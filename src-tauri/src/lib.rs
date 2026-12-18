@@ -153,6 +153,7 @@ pub fn run() {
             commands::clear_api_key,
             commands::api_key_state,
             commands::find_brain_python,
+            commands::fetch_remote_models,
             commands::brain_status,
             commands::start_brain,
             commands::stop_brain,

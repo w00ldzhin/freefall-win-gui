@@ -239,13 +239,127 @@ function bindSettingsTab() {
   $("find-python")?.addEventListener("click", findPython);
   $("reset-consent")?.addEventListener("click", resetConsent);
   $("save-settings")?.addEventListener("click", saveSettings);
-  // Пресеты base_url: клик подставляет URL в поле.
+  // Пресеты base_url: клик подставляет URL в поле и сразу грузет модели сервера.
   document.querySelectorAll(".preset-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const input = $("set-base-url");
       if (input) input.value = btn.dataset.url || "";
+      fetchRemoteModels(settingsModelsArgs());
     });
   });
+  // Кнопка «Загрузить модели» и автозагрузка при потере фокуса с Base URL.
+  $("load-models")?.addEventListener("click", () => fetchRemoteModels(settingsModelsArgs()));
+  $("set-base-url")?.addEventListener("blur", () => {
+    const url = $("set-base-url")?.value.trim() || "";
+    if (url && url !== loadedModelsUrl.settings) {
+      fetchRemoteModels(settingsModelsArgs());
+    }
+  });
+  // Выбор из загруженного списка подставляется в поле «Модель» (ручной ввод
+  // остаётся доступен: нестандартный сервер может не отдать /models).
+  $("set-remote-models")?.addEventListener("change", () => {
+    const select = $("set-remote-models");
+    const model = $("set-model");
+    if (select && model && select.value) model.value = select.value;
+  });
+}
+
+// ── модели с OpenAI-совместимого сервера (GET /models) ────────
+
+// Base URL, для которого список уже загружен: blur не перезапрашивает
+// один и тот же адрес, но перезагрузит изменённый.
+const loadedModelsUrl = { settings: "", onboarding: "" };
+
+function settingsModelsArgs() {
+  return {
+    scope: "settings",
+    urlInput: "set-base-url",
+    select: "set-remote-models",
+    status: "models-status",
+    keyInput: "set-api-key",
+    button: "load-models",
+  };
+}
+
+function wizardModelsArgs() {
+  return {
+    scope: "onboarding",
+    urlInput: "ob-base-url",
+    select: "ob-remote-models",
+    status: "ob-models-status",
+    keyInput: "ob-api-key",
+    button: "ob-load-models",
+  };
+}
+
+// Список моделей с сервера (команда fetch_remote_models): Vision-модели
+// доступны для выбора, текстовые — disabled. Ошибка сервера не блокирует
+// ручной ввод имени модели.
+async function fetchRemoteModels({ scope, urlInput, select, status, keyInput, button }) {
+  if (!tauri) return;
+  const baseUrl = $(urlInput)?.value.trim() || "";
+  const statusEl = $(status);
+  const buttonEl = $(button);
+  const showStatus = (text) => {
+    if (statusEl) {
+      statusEl.hidden = false;
+      statusEl.textContent = text;
+    }
+  };
+  if (!baseUrl) {
+    showStatus("Сначала укажите Base URL сервера.");
+    return;
+  }
+  if (!/^https?:\/\//i.test(baseUrl)) {
+    showStatus("Base URL должен начинаться с http:// или https://.");
+    return;
+  }
+  // Ключ опционален: введённый — уходит на сервер, иначе бэкенд возьмёт
+  // сохранённый (KeyStore «custom»).
+  const apiKey = $(keyInput)?.value.trim() || null;
+  if (buttonEl) buttonEl.disabled = true;
+  showStatus("Загружаю список моделей…");
+  try {
+    const models = (await tauri.core.invoke("fetch_remote_models", { baseUrl, apiKey })) || [];
+    const visionCount = renderRemoteModels($(select), models);
+    loadedModelsUrl[scope] = baseUrl;
+    showStatus(
+      visionCount > 0
+        ? `Загружено ${models.length} моделей, с Vision: ${visionCount}. Выберите в списке или введите имя вручную.`
+        : `Загружено ${models.length} моделей, но Vision-модели не найдены — введите имя модели вручную.`
+    );
+  } catch (err) {
+    showStatus(`Не удалось загрузить модели: ${err}. Имя модели можно ввести вручную.`);
+  } finally {
+    if (buttonEl) buttonEl.disabled = false;
+  }
+}
+
+// Заполняет select: Vision-модели помечены бейджем [Vision] и доступны,
+// текстовые (supportsVision === false) — disabled с пометкой, чтобы их
+// случайно не выбрали для задач со скриншотами.
+function renderRemoteModels(select, models) {
+  if (!select) return 0;
+  select.innerHTML = "";
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = "— выберите модель —";
+  select.appendChild(placeholder);
+  let visionCount = 0;
+  for (const model of models) {
+    const option = document.createElement("option");
+    option.value = model.id;
+    if (model.supportsVision) {
+      option.textContent = `[Vision] ${model.id}`;
+      visionCount += 1;
+    } else {
+      option.textContent = `${model.id} (нет Vision — не видит экран)`;
+      option.disabled = true;
+    }
+    select.appendChild(option);
+  }
+  select.hidden = false;
+  return visionCount;
 }
 
 // ── онбординг (спека 4.4: три шага) ────────────────────────
@@ -287,6 +401,9 @@ function applyWizardProviderVisibility() {
   if (keyBlock) keyBlock.style.display = showKeyBlock(provider) ? "" : "none";
   const urlBlock = $("ob-base-url-block");
   if (urlBlock) urlBlock.hidden = !isCustomProvider(provider);
+  // Загрузка моделей — только для custom (OpenAI-compatible).
+  const modelsBlock = $("ob-models-block");
+  if (modelsBlock) modelsBlock.hidden = !isCustomProvider(provider);
 }
 
 async function wizardNext1() {
@@ -331,6 +448,20 @@ function bindWizard() {
     tauri?.core?.invoke("hide_window", { label: "settings" }).catch(console.warn);
   });
   $("ob-provider")?.addEventListener("change", applyWizardProviderVisibility);
+  // Модели сервера: кнопка, автозагрузка при потере фокуса с Base URL,
+  // выбор из списка подставляется в поле «Модель».
+  $("ob-load-models")?.addEventListener("click", () => fetchRemoteModels(wizardModelsArgs()));
+  $("ob-base-url")?.addEventListener("blur", () => {
+    const url = $("ob-base-url")?.value.trim() || "";
+    if (url && url !== loadedModelsUrl.onboarding) {
+      fetchRemoteModels(wizardModelsArgs());
+    }
+  });
+  $("ob-remote-models")?.addEventListener("change", () => {
+    const select = $("ob-remote-models");
+    const model = $("ob-model");
+    if (select && model && select.value) model.value = select.value;
+  });
 }
 
 // ── история (спека 4.6) ────────────────────────────────────
