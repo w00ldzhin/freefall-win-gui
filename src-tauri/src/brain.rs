@@ -50,6 +50,12 @@ pub struct BrainSupervisor {
     state: Mutex<SupState>,
 }
 
+impl Default for BrainSupervisor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BrainSupervisor {
     pub fn new() -> Self {
         Self {

@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub mod brain;
+pub mod capture;
 pub mod commands;
 pub mod config;
 pub mod protocol;

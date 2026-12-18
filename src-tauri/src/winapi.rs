@@ -37,6 +37,30 @@ pub fn primary_monitor_size() -> (i32, i32) {
     (0, 0)
 }
 
+/// COM apartment for this thread (WIC needs one; S_FALSE — already
+/// initialized — is not an error). Upstream `win::init`, COM half.
+#[cfg(target_os = "windows")]
+pub fn init_com() -> Result<(), String> {
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+    // SAFETY: thread COM initialization, before any COM object on this thread.
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if hr.is_err() {
+            return Err(format!("COM: {}", windows::core::Error::from(hr)));
+        }
+    }
+    Ok(())
+}
+
+/// Once per thread that runs the session: per-monitor DPI awareness and a
+/// COM apartment (upstream `win::init`). The DPI call fails when a manifest
+/// already set the context — fine either way.
+#[cfg(target_os = "windows")]
+pub fn init() -> Result<(), String> {
+    init_dpi_awareness();
+    init_com()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
