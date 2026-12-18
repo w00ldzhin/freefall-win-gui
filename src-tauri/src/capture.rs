@@ -400,10 +400,33 @@ pub trait ScreenSource {
 }
 
 /// One frame ready for the wire: meta text first, then the binary frame.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SentFrame {
     pub meta: Envelope,
     pub binary: Vec<u8>,
+}
+
+/// A static screen still gets a frame every this many seconds, so the brain
+/// never waits for a fresh one (its own capture does the same: `ChangeGate`'s
+/// heartbeat — "the model never works from a stale view") and the frame a
+/// command was grounded on never goes stale while the model thinks.
+pub const HEARTBEAT_S: f64 = 2.5;
+
+/// Rebuild the last sent frame as a heartbeat: the same pixels under a new
+/// seq and timestamp, so the brain reads it as a fresh frame of a screen that
+/// did not change. `captured` keeps the time of the last real grab — the
+/// pixels are that old.
+pub fn heartbeat_of(last: &SentFrame, seq: u32, ts: f64, captured: f64) -> SentFrame {
+    let mut meta = last.meta.clone();
+    meta.ts = Some(ts);
+    if let Some(obj) = meta.data.as_object_mut() {
+        obj.insert("seq".to_string(), serde_json::json!(seq));
+        obj.insert("captured".to_string(), serde_json::json!(captured));
+    }
+    SentFrame {
+        meta,
+        binary: last.binary.clone(),
+    }
 }
 
 /// One tick of the capture loop: grab → gate → pack. Advances `seq` only
@@ -1055,6 +1078,12 @@ pub fn run_capture_thread(
     let mut gate = FrameGate::new();
     let mut seq = 0u32;
     let clock = Instant::now();
+    // Heartbeat state: a static screen still gets a frame every HEARTBEAT_S,
+    // so the brain never hangs on a fresh-frame wait and the frame a command
+    // is grounded on never goes stale while the model thinks.
+    let mut last_sent: Option<SentFrame> = None;
+    let mut last_sent_at: Option<Instant> = None;
+    let mut last_captured: f64 = 0.0;
     loop {
         if shutdown.load(Ordering::Relaxed) {
             return Ok(());
@@ -1062,11 +1091,29 @@ pub fn run_capture_thread(
         match capture_tick(&mut *capturer, &mut gate, &mut seq, clock) {
             Ok(Some(frame)) => {
                 // The receiver is gone: the session is closed.
-                if out.send(frame).is_err() {
+                if out.send(frame.clone()).is_err() {
                     return Ok(());
                 }
+                last_captured = frame.meta.data["captured"].as_f64().unwrap_or(0.0);
+                last_sent_at = Some(Instant::now());
+                last_sent = Some(frame);
             }
-            Ok(None) => {}
+            Ok(None) => {
+                // Unchanged screen: the heartbeat is due once HEARTBEAT_S has
+                // passed since the last frame went out (real or heartbeat).
+                let due = last_sent_at.is_some_and(|at| at.elapsed().as_secs_f64() >= HEARTBEAT_S);
+                if due {
+                    if let Some(last) = &last_sent {
+                        let ts = clock.elapsed().as_secs_f64();
+                        let beat = heartbeat_of(last, seq, ts, last_captured);
+                        seq = seq.wrapping_add(1);
+                        if out.send(beat).is_err() {
+                            return Ok(());
+                        }
+                        last_sent_at = Some(Instant::now());
+                    }
+                }
+            }
             Err(e) => return Err(e),
         }
         if interval > std::time::Duration::ZERO {
@@ -1164,6 +1211,25 @@ mod tests {
         assert_eq!(env.data["captured"].as_f64(), Some(12.483));
         // The envelope carries the frame ts.
         assert_eq!(env.ts, Some(12.5));
+    }
+
+    #[test]
+    fn heartbeat_rebuilds_the_last_frame_under_a_new_seq_and_ts() {
+        // A static screen: the last frame goes out again under a fresh seq/ts
+        // so the brain reads it as a new frame; the pixels and geometry stay,
+        // and `captured` keeps the pixels' real age (the last real grab).
+        let last = SentFrame {
+            meta: frame_meta_envelope(3, 10.0, 640, 480, 1, 1.0, 10.0),
+            binary: vec![1, 2, 3],
+        };
+        let hb = heartbeat_of(&last, 4, 12.5, 10.0);
+        assert_eq!(hb.binary, last.binary, "the same pixels go out again");
+        assert_eq!(hb.meta.kind, "media.frame.meta");
+        assert_eq!(hb.meta.data["seq"], 4, "a fresh seq, or the brain drops it");
+        assert_eq!(hb.meta.ts, Some(12.5), "a fresh ts");
+        assert_eq!(hb.meta.data["captured"], 10.0, "captured stays the pixels' real age");
+        assert_eq!(hb.meta.data["width"], 640);
+        assert_eq!(hb.meta.data["height"], 480);
     }
 
     #[test]

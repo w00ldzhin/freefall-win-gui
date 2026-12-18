@@ -496,6 +496,62 @@ pub struct RouterContext {
     pub history: Arc<HistoryTracker>,
 }
 
+/// How many frames the drive commands can map against. The model grounds a
+/// turn on the newest frame and answers tens of seconds later; at the capture
+/// rate (4 frames/s) a thinking window holds hundreds of frames, and the ring
+/// must still carry the grounded one when the command lands. Upstream keeps 16
+/// and sends a frame every tick; this client gates on change, so the ring is
+/// sized for the whole planning latency (~8.5 min of continuous change) —
+/// dropping the grounded frame early is what made the first `click` of a live
+/// session fail with `no_frame_mapping`.
+const FRAME_HISTORY: usize = 2048;
+
+/// The newest frames with their screen mapping, oldest first.
+pub(crate) struct FrameRing {
+    entries: VecDeque<(u32, Mapping)>,
+}
+
+impl FrameRing {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, seq: u32, mapping: Mapping) {
+        self.entries.push_back((seq, mapping));
+        while self.entries.len() > FRAME_HISTORY {
+            self.entries.pop_front();
+        }
+    }
+
+    pub(crate) fn get(&self, seq: u32) -> Option<Mapping> {
+        self.entries
+            .iter()
+            .find(|(s, _)| *s == seq)
+            .map(|(_, m)| *m)
+    }
+}
+
+/// The frame a command was grounded on, or why it cannot be mapped.
+pub(crate) fn resolve_frame_mapping(
+    seq: Option<u32>,
+    ring: &FrameRing,
+) -> Result<Mapping, &'static str> {
+    let Some(seq) = seq else {
+        return Err("no_frame_mapping");
+    };
+    ring.get(seq).ok_or("no_frame_mapping")
+}
+
+/// The geometry estimate before the first frame: the primary monitor. The
+/// element paths act in the frame the UIA tables were read into; until the
+/// first real capture (~250 ms) this stands in, so `last_frame` is never None.
+fn initial_frame() -> Option<(u32, u32, u32, Option<[f64; 4]>)> {
+    let b = crate::winlist::win32::primary_bounds();
+    Some((0, b[2].max(0.0) as u32, b[3].max(0.0) as u32, None))
+}
+
 /// Route brain events until the session closes (Sprint 1.2 + 2.1 + 2.2 + 4):
 ///
 /// - `computer.commands` → pending queue → dry-run executor, Background UIA
@@ -544,7 +600,10 @@ pub fn spawn_event_router(
     let executor = Executor;
     let mut queue = CommandQueue::new();
     let clock = Instant::now();
-    let mut last_frame: Option<(u32, u32, u32, Option<[f64; 4]>)> = None;
+    // The element paths act in the frame the UIA tables were read into: the
+    // primary monitor stands in until the first real capture (~250 ms), so
+    // `last_frame` is never None.
+    let mut last_frame: Option<(u32, u32, u32, Option<[f64; 4]>)> = initial_frame();
     let mut last_table_built: Option<std::time::Instant> = None;
     let mut table_serial: u32 = 0;
     let mut table_store = TableStore::new();
@@ -557,7 +616,7 @@ pub fn spawn_event_router(
     // mappings drive commands plan against, and the SendInput backend.
     let mut arbiter = InputArbiter::new();
     let mut user_events = user_events;
-    let mut frames_ring: VecDeque<(u32, Mapping)> = VecDeque::new();
+    let mut frames_ring = FrameRing::new();
     let mut drive = if mode == Mode::Drive {
         Some(DriveBackend::new())
     } else {
@@ -865,10 +924,7 @@ pub fn spawn_event_router(
                         region: region.unwrap_or_else(crate::winlist::win32::primary_bounds),
                         frame: [w, h],
                     };
-                    frames_ring.push_back((seq, mapping));
-                    while frames_ring.len() > 8 {
-                        frames_ring.pop_front();
-                    }
+                    frames_ring.push(seq, mapping);
                     // Drive mode without a bound target: still report what
                     // the agent holds (client.state.held), throttled to one
                     // per second like the element table below.
@@ -1095,7 +1151,7 @@ async fn run_drive_queue(
     drive: &mut Option<DriveBackend>,
     arbiter: &mut InputArbiter,
     user_events: &mut Option<mpsc::UnboundedReceiver<UserEvent>>,
-    frames_ring: &VecDeque<(u32, Mapping)>,
+    frames_ring: &FrameRing,
     table_store: &TableStore,
     last_frame: Option<(u32, u32, u32, Option<[f64; 4]>)>,
     clock: Instant,
@@ -1184,7 +1240,7 @@ async fn execute_drive_command(
     drive_consent: bool,
     target: Option<&RouterTarget>,
     drive: &mut Option<DriveBackend>,
-    frames_ring: &VecDeque<(u32, Mapping)>,
+    frames_ring: &FrameRing,
     table_store: &TableStore,
     last_frame: Option<(u32, u32, u32, Option<[f64; 4]>)>,
     now: f64,
@@ -1232,13 +1288,9 @@ async fn execute_drive_command(
         );
     }
     // Coordinate/keyboard lines: plan against the frame, post through SendInput.
-    let seq = match cmd.frame_seq.or(cmd.seq) {
-        Some(s) => s,
-        None => return result(false, Some("no_frame_mapping"), None),
-    };
-    let mapping = match frames_ring.iter().find(|(s, _)| *s == seq).map(|(_, m)| *m) {
-        Some(m) => m,
-        None => return result(false, Some("no_frame_mapping"), None),
+    let mapping = match resolve_frame_mapping(cmd.frame_seq.or(cmd.seq), frames_ring) {
+        Ok(m) => m,
+        Err(e) => return result(false, Some(e), None),
     };
     let events = match plan_line(&line, &mapping) {
         Ok(events) => events,
@@ -1362,6 +1414,46 @@ async fn run_drive_element(
 mod tests {
     use super::*;
     use crate::brain::{owner_proof, OwnerRole};
+
+    #[test]
+    fn a_frame_grounded_before_a_long_thinking_window_still_maps() {
+        // The model grounds a turn on the newest frame and answers tens of
+        // seconds later; at 4 frames/s that window holds hundreds of frames.
+        // The grounded frame must survive the whole window, or the first
+        // click of a live session fails with no_frame_mapping.
+        let mut ring = FrameRing::new();
+        let total = FRAME_HISTORY as u32 + 600;
+        for s in 0..total {
+            ring.push(
+                s,
+                Mapping {
+                    region: [0.0, 0.0, 1920.0, 1080.0],
+                    frame: [1920, 1080],
+                },
+            );
+        }
+        let grounded = total - 600;
+        assert!(
+            resolve_frame_mapping(Some(grounded), &ring).is_ok(),
+            "the grounded frame survived the thinking window"
+        );
+        assert!(
+            resolve_frame_mapping(Some(0), &ring).is_err(),
+            "frames older than the whole ring stay an honest error"
+        );
+        assert!(
+            resolve_frame_mapping(None, &ring).is_err(),
+            "a command without a frame seq has nothing to map against"
+        );
+    }
+
+    #[test]
+    fn the_first_frame_estimate_is_usable_before_any_capture() {
+        let (seq, w, h, region) = initial_frame().expect("an estimate even before the first frame");
+        assert_eq!(seq, 0);
+        assert!(w > 0 && h > 0, "the primary monitor has a size: {w}x{h}");
+        assert!(region.is_none(), "full-screen geometry needs no region override");
+    }
 
     #[test]
     fn owner_check_verifies_a_matching_brain_proof() {

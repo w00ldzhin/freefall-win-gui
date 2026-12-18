@@ -329,17 +329,35 @@ impl BrainSupervisor {
     }
 }
 
+/// Loopback always bypasses a system proxy: a proxy (xray, WARP, a corporate
+/// client) cannot reach this computer's localhost, and a model call to
+/// llama.cpp/Ollama/LM Studio through it hangs until the task times out. The
+/// launcher chain may not carry NO_PROXY, so the brain always gets it.
+const NO_PROXY_VALUE: &str = "127.0.0.1,localhost,::1";
+
 /// The child's environment: exit-with-app, the owner token, the provider
-/// keys. The keys go in as environment variables for the child only — never
-/// arguments, files, logs or the WebSocket. The owner handshake (spec 3.3):
-/// the brain reads FREEFALL_OWNER_TOKEN once and removes it from its
-/// environment (server/__init__.py::take_owner_token). A brain given a token
-/// serves only the app holding it; this client proves the token in
-/// session.create and checks the brain's answer in session.created.
-fn apply_child_env(cmd: &mut Command, owner_token: &str, keys: &[(String, String)]) {
-    cmd.env("FREEFALL_EXIT_WITH_APP", "1");
-    cmd.env(TOKEN_ENV, owner_token);
+/// keys, and the loopback proxy bypass. The keys go in as environment
+/// variables for the child only — never arguments, files, logs or the
+/// WebSocket. The owner handshake (spec 3.3): the brain reads
+/// FREEFALL_OWNER_TOKEN once and removes it from its environment
+/// (server/__init__.py::take_owner_token). A brain given a token serves only
+/// the app holding it; this client proves the token in session.create and
+/// checks the brain's answer in session.created.
+fn child_env(owner_token: &str, keys: &[(String, String)]) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("FREEFALL_EXIT_WITH_APP".to_string(), "1".to_string()),
+        (TOKEN_ENV.to_string(), owner_token.to_string()),
+        ("NO_PROXY".to_string(), NO_PROXY_VALUE.to_string()),
+        ("no_proxy".to_string(), NO_PROXY_VALUE.to_string()),
+    ];
     for (key, value) in keys {
+        env.push((key.clone(), value.clone()));
+    }
+    env
+}
+
+fn apply_child_env(cmd: &mut Command, owner_token: &str, keys: &[(String, String)]) {
+    for (key, value) in child_env(owner_token, keys) {
         cmd.env(key, value);
     }
 }
@@ -606,6 +624,25 @@ fn log_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_brain_child_always_bypasses_a_system_proxy_for_loopback() {
+        // A system proxy (xray, WARP, a corporate client) cannot reach this
+        // computer's localhost: a model call to llama.cpp/Ollama through it
+        // hangs until the task times out. The brain always gets the bypass,
+        // whatever the launcher chain left out.
+        let env = child_env("tok", &[("OPENAI_API_KEY".to_string(), "k".to_string())]);
+        let get = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        assert_eq!(
+            get("NO_PROXY"),
+            Some("127.0.0.1,localhost,::1"),
+            "loopback must bypass the system proxy"
+        );
+        assert_eq!(get("no_proxy"), Some("127.0.0.1,localhost,::1"));
+        assert_eq!(get("FREEFALL_OWNER_TOKEN"), Some("tok"));
+        assert_eq!(get("FREEFALL_EXIT_WITH_APP"), Some("1"));
+        assert_eq!(get("OPENAI_API_KEY"), Some("k"));
+    }
 
     #[test]
     fn owner_token_is_64_hex_chars() {
