@@ -85,7 +85,7 @@ GUI-клиент — второй Windows-клиент на том же прот
 - **Текстовый кадр = один JSON-конверт** `{type, id?, session?, ts?, data}`,
   валидируемый схемой (`additionalProperties: false` — незнакомые поля падают).
 - **Бинарный кадр = медиа** с 13-байтовым заголовком (см. 3.6).
-- Brain всегда заполняет `id`, `session`, `ts` ( BrainEnvelope ); клиентские конверты —
+- Brain всегда заполняет `id`, `session`, `ts` (BrainEnvelope); клиентские конверты —
   без них (кроме `ts` по желанию).
 - Невалидный `session.create` / истёкший таймаут → close `1008 "invalid session.create or missing consent"`.
 - Любой путь кроме `/v1/session` → close `1008 "expected /v1/session"` (на этом построён probe, 3.2).
@@ -240,9 +240,9 @@ Brain-кадры всегда с `id`, `session`, `ts`.
 | type | data-schema | назначение |
 |---|---|---|
 | `session.created` | SessionCreated | ответ на create (+`owner_proof`) |
-| `computer.label.updated` | LabelUpdated | `{label, detail?}` — статус: `Listening` ( resting-лейбл между задачами), `Thinking`, `Working`, `Paused`, `Waiting for you`, `Idle`. На `Listening`/`Paused` клиент сбрасывает pending-команды |
+| `computer.label.updated` | LabelUpdated | `{label, detail?}` — статус: `Listening` (resting-лейбл между задачами), `Thinking`, `Working`, `Paused`, `Waiting for you`, `Idle`. На `Listening`/`Paused` клиент сбрасывает pending-команды |
 | `computer.commands` | Commands | батч команд: `{cmds:[WireCommand], turn?, frame_seq?}` (см. 3.8) |
-| `computer.safety.started` | SafetyEvent | gate начал проверять строку: `{cmd_id, risk?, outcome?, reason?, target?{x,y,display}, frame_seq?}` — overlay может « Лететь » к target заранее |
+| `computer.safety.started` | SafetyEvent | gate начал проверять строку: `{cmd_id, risk?, outcome?, reason?, target?{x,y,display}, frame_seq?}` — overlay может «лететь» к target заранее |
 | `computer.safety.finished` | SafetyEvent | `{cmd_id, outcome: allow\|confirm\|block, withdrawn?}` — второй раз с `withdrawn: true`, если строку не отправили |
 | `confirm.request` | ConfirmRequest | `{confirm_id, cmd_id?, summary, countdown_s}` (см. 3.9) |
 | `ink.draw` | InkDraw | упрощённая рисовалка Live: `{shape: circle\|rect\|arrow\|line\|text\|clear, params, color?, ttl_ms?}` |
@@ -258,7 +258,7 @@ Brain-кадры всегда с `id`, `session`, `ts`.
 ### 3.6 Медиа-кадры (бинарные фреймы)
 
 `x-media`: заголовок `>BdI` — **13 байт, big-endian**: `kind:uint8`, `ts:float64`, `seq:uint32`.
-PCM16-сэмлы — little-endian. correspondирующий текстовый `media.frame.meta` несёт
+PCM16-сэмлы — little-endian. сопутствующий текстовый `media.frame.meta` несёт
 `seq`, размеры, display, scale, `changed_rect`, `captured` (когда пиксели захвачены, на том же
 клиентском часах, что `ts` и `at` результатов команд — brain по нему считает, какой кадр
 «показывает» ввод).
@@ -374,8 +374,9 @@ Brain посылает `confirm.request` (обычно перед quit/close-ш�
  "data": {"confirm_id": "0004", "cmd_id": "0004", "summary": "press return (send)", "countdown_s": 60}}
 ```
 
-UI показывает pill с countdown (macOS: «Press Send in 3 s», авто-продолжение по истечении —
-узел графа `assets_freefall_app_confirm_light_countdown_autoproceed`), кнопки **Cancel / Now**.
+UI показывает pill с countdown (macOS: «Press Send in 3 s» — узел графа
+`assets_freefall_app_confirm_light_countdown_autoproceed`), кнопки **Cancel / Now**.
+Таймаут подтверждения = отказ (правило протокола).
 Ответ:
 
 ```json
@@ -383,7 +384,7 @@ UI показывает pill с countdown (macOS: «Press Send in 3 s», авт�
 ```
 
 - **Таймаут = отказ.** Клиент без UI отклоняет всё.
-- Отказ → brain не отправляет строку (и possibly шлёт `computer.safety.finished` c `withdrawn`).
+- Отказ → brain не отправляет строку (и, возможно, шлёт `computer.safety.finished` c `withdrawn`).
 
 ### 3.10 Скриншоты: захват, client.state, Private mode
 
@@ -431,7 +432,7 @@ Capture-цикл клиента:
 2. Пока зажат: индикатор микрофона (UI), бинарные кадры kind=2 (PCM16 24 kHz mono)
    + `media.frame.meta` не нужен (аудио отдельно от screen seq — у аудио свой `seq`).
 3. Отпущен → `input.audio.end` (`{}`).
-4. Brain-сторона STT (`audio/stt.py`): облачный STT по配置的 провайдеру или `whisper-local`
+4. Brain-сторона STT (`audio/stt.py`): облачный STT настроенного провайдера или `whisper-local`
    (loopback whisper-server, `--stt whisper-local`, `FREEFALL_WHISPER_LOCAL_BASE_URL=http://127.0.0.1:8178/v1.`).
 5. Транскрипт превращается в задачу. Если речевой путь brain'а недоступен —
    `error` c `speech_fallback: true` (напр. `{"code": "audio", "message": "No key for OpenAI speech. See Settings.", "speech_fallback": true}`);
@@ -558,7 +559,7 @@ stroke/step/label/card/text/pen/marker/erase/clear/answer` + опции `@id`, `
 ```
 
 С confirm-ём в середине: `confirm.request` → UI pill countdown → `confirm.reply` →
-(approved) `computer.commands` / (denied|timeout) nicего, возможно `safety.finished withdrawn`.
+(approved) `computer.commands` / (denied|timeout) — ничего, возможно `safety.finished withdrawn`.
 
 ---
 
@@ -588,7 +589,7 @@ stroke/step/label/card/text/pen/marker/erase/clear/answer` + опции `@id`, `
 
 - `FreefallClient/UI/Overlay.swift` — на **каждый экран** прозрачный NSPanel уровня
   screen-saver, click-through везде кроме pill (stop/cancel/now): mouse events включаются
-  только под курсором на pill. Никогда не активates Freefall. `sharingType = .none` —
+  только под курсором на pill. Никогда не активирует Freefall. `sharingType = .none` —
   оверлей не попадает в захват экрана, пока пользователь явно не позволит модели видеть Freefall.
 - `UI/DrawLayer.swift` + `UI/DrawShots.swift` + `FreefallCore/Draw.swift`, `DrawGeometry.swift` —
   рендер: метки (шрифт 12.5 semibold + «F»-диск Freefall 14pt перед каждой нарисованной словом,
@@ -664,7 +665,7 @@ stroke/step/label/card/text/pen/marker/erase/clear/answer` + опции `@id`, `
   OpenAI-совместимые серверы (ollama/lmstudio/vllm с количеством моделей), ключи провайдеров,
   whisper-local, dexter pointer lane, STT-конфиг; печатает отчёт (`print_report`).
 - `FreefallCore/DiagnosticReport.swift` — «Copy a report» для issue: **никогда** не содержит ключ,
-  текст запроса или содержимое экрана. Facts: версии, ОС, модель маины, режим, capture mode,
+  текст запроса или содержимое экрана. Facts: версии, ОС, выбранная модель, режим, capture mode,
   провайдер+модель, состояние ключа («saved»/«missing»/«not-needed»), brain, permissions,
   последняя задача (state, mode, число шагов, длительность — **не title**); из логов brain'а —
   только allowlist форм строк (startup, task status, provider/PTT errors, Python tracebacks)
@@ -717,7 +718,7 @@ stroke/step/label/card/text/pen/marker/erase/clear/answer` + опции `@id`, `
 | Accessibility | `uia.rs` | `IUIAutomation`, `ElementFromHandleBuildCache` (control view, subtree), `to_ax`, rect mapping, re-locating | ✅ |
 | Secure fields | `uia.rs` | `IsPassword` кэш; value только у не-password; password-поле никогда не действует по элементу | ✅ |
 | Act, background | `uia.rs`, `background.rs`, `winlist.rs` | Invoke/Toggle/SelectionItem/ExpandCollapse/Value.SetValue/SetFocus; raw-строки как сообщения в окна target (`WindowFromPoint` сверка; focus window → caret → active → topmost); курсор не двигается | ✅ |
-| Act, drive | `keys.rs` | `SendInput` + `EVENT_TAG` в `dwExtraInfo`; печать 1 символ/вызов с 15 мс паузой (#939); brain拒绝 Drive `type` >1000 симв.; stop-линия при user key/scroll/lost hooks/held modifier/чужом окне впереди; отказ при зажатых Shift/Ctrl/Alt/Win; пунктуация через `VkKeyScanExW` | ✅ код готов, **но CLI отказывает `--mode drive`** (нет consent UI, TODO `core/runner.rs`) |
+| Act, drive | `keys.rs` | `SendInput` + `EVENT_TAG` в `dwExtraInfo`; печать 1 символ/вызов с 15 мс паузой (#939); brain отклоняет Drive `type` >1000 симв.; stop-линия при user key/scroll/lost hooks/held modifier/чужом окне впереди; отказ при зажатых Shift/Ctrl/Alt/Win; пунктуация через `VkKeyScanExW` | ✅ код готов, **но CLI отказывает `--mode drive`** (нет consent UI, TODO `core/runner.rs`) |
 | Held keys/buttons | core `plan::Held`, `keys.rs` | отпустить на Esc×2, takeover, `release all`, обрезанный SendInput, выход; nack перечисляет released | ✅ |
 | Esc×2, takeover | `hooks.rs` | `WH_KEYBOARD_LL` + `WH_MOUSE_LL` на своём потоке, не глотают ввод; poll между сообщениями brain и перед каждой командой; failure hooks-цикла = как Esc×2 | ✅ |
 | Запуск brain | `brain.rs` | bundled python, `python -I -B -m freefall.cli serve --host H --port P --only-named-hosted`, `FREEFALL_EXIT_WITH_APP=1`, `FREEFALL_OWNER_TOKEN`, START_WAIT 60 с, 200 строк логов в ошибку | ✅ |
@@ -785,7 +786,7 @@ freefall-win-gui/
     ├── icons/                  # заглушки (сгенерированы)
     └── src/
         ├── main.rs             # тонкий вход
-        ├── lib.rs              # RunRust: state, commands, plugin
+        ├── lib.rs              # run(): state, commands, plugin
         ├── protocol.rs         # конверт, события, медиа-заголовок (serde)
         ├── brain.rs            # BrainSupervisor: порт/probe/запуск/owner/health
         ├── session.rs          # WS-клиент сессии (connect, session.create, event loop)
@@ -810,7 +811,7 @@ freefall-win-gui/
   (7) остановка: terminate + закрытие stdin. Лог brain'а — в `%LOCALAPPDATA%\Freefall\logs\brain.log`
   с ротацией.
 - **`session.rs`** — `tokio-tungstenite` клиент: connect, отправка `session.create`
-  (platform: "windows", mode из конфига, capabilities без draw),recv-цикл: текстовые кадры →
+  (platform: "windows", mode из конфига, capabilities без draw), recv-цикл: текстовые кадры →
   `Envelope` → Tauri `emit` на frontend; бинарные → медиа-хук (заглушка capture-пайплайна).
   События UI → методы (`send_text`, `send_confirm_reply`, `send_command_results`, `send_client_state`).
 - **`config.rs`** — `toml`-настройки `%APPDATA%\freefall-win-gui\config.toml`:
@@ -848,24 +849,25 @@ futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
-reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
-rand = "0.9"            # owner token/nonce (CSPRNG)
-url = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rand = "0.8"            # owner token/nonce (CSPRNG)
 log = "0.4"
 env_logger = "0.11"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
-  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging",
-  "Win32_System_Threading", "Win32_Security",
+  "Win32_Foundation", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging",
 ] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 ```
 
-(`windows` используется в `winapi.rs`; остальные — по модулям. Версии подобраны под
-актуальную stable-линейку 2026; при несовместимости CI-первый же `cargo check` укажет.)
+(`windows` используется в `winapi.rs`; остальные — по модулям. Код `session.rs`/`brain.rs`
+написан версионно-устойчиво к tungstenite 0.24–0.27: `Message::Text(...into())`,
+`text.as_str()`, `bytes.into()` для бинарных, `frame.code == 1008` совместим и с `u16`,
+и с `CloseCode`. Версии подобраны под stable-линейку 2026; первый же `cargo check` в CI
+подтвердит резолвинг.)
 
 ### 7.5 Дорожная карта MVP (для планирования спринтов)
 
