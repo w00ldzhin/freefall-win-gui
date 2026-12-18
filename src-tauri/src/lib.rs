@@ -7,25 +7,32 @@ pub mod brain;
 pub mod capture;
 pub mod commands;
 pub mod config;
+pub mod drive;
 pub mod executor;
+pub mod hooks;
 pub mod protocol;
 pub mod session;
 pub mod uia;
 pub mod winapi;
 pub mod winlist;
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 pub struct AppState {
     pub config: Mutex<config::Config>,
     pub brain: Arc<brain::BrainSupervisor>,
-    /// The live session's send handle while a session is up; None before
-    /// the first send_task (the router owns the Session itself and drops it
-    /// — with the capture pipeline — when the session closes).
-    pub session: Mutex<Option<session::SessionHandle>>,
+    /// The live session (send handle + the mode it was created with) while a
+    /// session is up; None before the first send_task (the router owns the
+    /// Session itself and drops it — with the capture pipeline — when the
+    /// session closes).
+    pub session: Mutex<Option<session::LiveSession>>,
     /// The push-to-talk recording (Sprint 3): one at a time, driven by the
     /// talk shortcut and the Command Box mic button.
     pub ptt: Mutex<commands::PttState>,
+    /// The Stop button's request (Sprint 4): the router lets go of held
+    /// drive input and drops the pending queue.
+    pub ui_stop: Arc<AtomicBool>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -49,6 +56,7 @@ pub fn run() {
         brain: Arc::new(brain::BrainSupervisor::new()),
         session: Mutex::new(None),
         ptt: Mutex::new(commands::PttState::default()),
+        ui_stop: Arc::new(AtomicBool::new(false)),
     });
 
     let talk = config.shortcuts.talk.clone();
@@ -66,10 +74,12 @@ pub fn run() {
             commands::send_task,
             commands::confirm,
             commands::set_mode,
+            commands::set_drive_consent,
             commands::stop_task,
             commands::doctor,
             commands::list_target_apps,
             commands::overlay_metrics,
+            commands::minimize_window,
             commands::ptt_start,
             commands::ptt_stop,
         ])

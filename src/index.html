@@ -24,7 +24,10 @@
           <span id="status-label">Idle</span>
         </span>
       </div>
-      <button class="cb-gear" id="btn-settings" title="Настройки (Settings)" aria-label="Settings">⚙</button>
+      <div class="cb-header-actions">
+        <button class="cb-gear" id="btn-settings" title="Настройки (Settings)" aria-label="Settings">⚙</button>
+        <button class="cb-min" id="btn-minimize" title="Свернуть в трей" aria-label="Minimize">×</button>
+      </div>
     </header>
 
     <section class="cb-ask">
@@ -53,7 +56,7 @@
     <section class="cb-modes" role="radiogroup" aria-label="Режим исполнения">
       <button class="mode-btn" data-mode="dry-run" role="radio" aria-checked="true">Dry-run</button>
       <button class="mode-btn" data-mode="background" role="radio" aria-checked="false">Background</button>
-      <button class="mode-btn" data-mode="drive" role="radio" aria-checked="false" disabled>Drive</button>
+      <button class="mode-btn" data-mode="drive" role="radio" aria-checked="false">Drive</button>
     </section>
     <p class="cb-mode-note" id="mode-note">Показывает, что делалось бы. Ничего не нажимается.</p>
 
@@ -94,6 +97,24 @@
     <span class="confirm-countdown" id="confirm-countdown"></span>
     <button class="confirm-cancel" id="confirm-cancel">Cancel</button>
     <button class="confirm-now" id="confirm-now">Now</button>
+  </div>
+
+  <!-- Drive consent: явное предупреждение при первом выборе режима Drive.
+       «Разрешить Drive» сохраняет drive_consent (config.toml) и включает режим. -->
+  <div id="consent-overlay" class="consent-overlay" hidden>
+    <div class="consent-card" role="alertdialog" aria-modal="true" aria-labelledby="consent-title">
+      <div class="consent-title" id="consent-title">Разрешить Drive?</div>
+      <div class="consent-body">
+        Freefall сможет управлять мышью и клавиатурой: нажимать, печатать и
+        двигать курсор в активных окнах.
+        <strong>Нажмите Esc дважды в любой момент для мгновенной остановки</strong> —
+        все зажатые клавиши будут отпущены.
+      </div>
+      <div class="consent-actions">
+        <button class="consent-cancel" id="consent-cancel">Отмена</button>
+        <button class="consent-allow" id="consent-allow">Разрешить Drive</button>
+      </div>
+    </div>
   </div>
 
   <script src="app.js"></script>

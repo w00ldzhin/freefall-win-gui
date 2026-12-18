@@ -52,6 +52,7 @@ async function init() {
     const status = await tauri.core.invoke("brain_status");
     renderBrainStatus(status);
     loadTargetApps();
+    loadDriveConsent();
     // Список целей свежий, когда пользователь готов его выбирать.
     $("target-input")?.addEventListener("focus", loadTargetApps);
   } catch (err) {
@@ -168,6 +169,16 @@ function bindAgentEvents() {
     const p = e.payload || {};
     addStep("error", p.hint || `Голос недоступен: ${p.message || p.code || "audio"}`);
   });
+
+  // Esc×2 / захват управления (sprint 4): выполнение остановлено пользователем,
+  // зажатые клавиши отпущены.
+  t.event.listen("agent:nack", (e) => {
+    const p = e.payload || {};
+    const why = p.scope === "escape" ? "Esc×2" : "ввод пользователя";
+    const released = (p.released || []).join(", ");
+    addStep("error", `Остановлено: ${why}${released ? ` · отпущено: ${released}` : ""}`);
+    setLabel("Paused");
+  });
 }
 
 // ── таймлайн шагов ────────────────────────────────────────
@@ -230,13 +241,68 @@ const MODE_NOTES = {
   drive: "Использует реальные мышь и клавиатуру. Движение — взять управление.",
 };
 
-function selectMode(btn) {
-  if (btn.disabled) return;
+// Drive consent (спецификация 3.7): при первом выборе режима Drive — явное
+// предупреждение. «Разрешить Drive» сохраняет drive_consent (config.toml).
+let driveConsent = false;
+
+async function loadDriveConsent() {
+  if (!tauri) return;
+  try {
+    const config = await tauri.core.invoke("get_config");
+    driveConsent = Boolean(config && config.drive_consent);
+  } catch (err) {
+    console.warn("get_config:", err);
+  }
+}
+
+function applyMode(btn) {
   document.querySelectorAll(".mode-btn").forEach((b) => b.setAttribute("aria-checked", "false"));
   btn.setAttribute("aria-checked", "true");
   const note = $("mode-note");
   if (note) note.textContent = MODE_NOTES[btn.dataset.mode] || "";
   if (tauri) tauri.core.invoke("set_mode", { mode: btn.dataset.mode }).catch(console.warn);
+}
+
+function selectMode(btn) {
+  if (btn.disabled) return;
+  // Drive двигает реальные мышь и клавиатуру: сначала явное согласие.
+  if (btn.dataset.mode === "drive" && !driveConsent) {
+    showConsent(btn);
+    return;
+  }
+  applyMode(btn);
+}
+
+function showConsent(pendingBtn) {
+  const overlay = $("consent-overlay");
+  if (!overlay) return;
+  overlay.dataset.pendingMode = (pendingBtn && pendingBtn.dataset.mode) || "drive";
+  overlay.hidden = false;
+}
+
+function hideConsent() {
+  const overlay = $("consent-overlay");
+  if (overlay) overlay.hidden = true;
+}
+
+async function allowConsent() {
+  const overlay = $("consent-overlay");
+  const mode = (overlay && overlay.dataset.pendingMode) || "drive";
+  hideConsent();
+  if (!tauri) return;
+  try {
+    await tauri.core.invoke("set_drive_consent", { granted: true });
+    driveConsent = true;
+    const btn = document.querySelector(`.mode-btn[data-mode="${mode}"]`);
+    if (btn) applyMode(btn);
+  } catch (err) {
+    console.warn("set_drive_consent:", err);
+  }
+}
+
+function cancelConsent() {
+  // Pending-режим не применялся — предыдущий выбор остаётся.
+  hideConsent();
 }
 
 // ── confirm pill (confirm.request → confirm.reply) ────────
@@ -463,6 +529,11 @@ document.addEventListener("DOMContentLoaded", () => {
   $("btn-settings")?.addEventListener("click", () => {
     // TODO(sprint-4): окно настроек (провайдеры/модели/голос/шорткаты/privacy)
   });
+  $("btn-minimize")?.addEventListener("click", () => {
+    if (tauri) tauri.core.invoke("minimize_window").catch(console.warn);
+  });
+  $("consent-allow")?.addEventListener("click", allowConsent);
+  $("consent-cancel")?.addEventListener("click", cancelConsent);
 
   $("confirm-cancel")?.addEventListener("click", () => {
     const id = $("confirm-pill")?.dataset?.confirmId;

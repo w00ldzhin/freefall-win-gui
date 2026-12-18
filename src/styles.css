@@ -77,10 +77,43 @@ body {
 
 @keyframes pulse { 50% { opacity: 0.35; } }
 
-.cb-gear {
+.cb-header-actions { display: flex; align-items: center; gap: 4px; }
+
+.cb-gear, .cb-min {
   background: none; border: none; color: var(--fg-muted);
   font-size: 16px; cursor: pointer;
+  width: 26px; height: 26px; border-radius: 6px;
+  display: inline-flex; align-items: center; justify-content: center;
 }
+.cb-gear:hover, .cb-min:hover { color: var(--fg); background: rgba(255, 255, 255, 0.08); }
+.cb-min { font-size: 18px; line-height: 1; }
+
+/* ── drive consent modal ─────────────────────────────────── */
+.consent-overlay {
+  position: fixed; inset: 0; z-index: 50;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex; align-items: center; justify-content: center;
+  padding: 16px;
+}
+.consent-overlay[hidden] { display: none; }
+.consent-card {
+  background: var(--bg-card);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: var(--radius);
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55);
+  padding: 16px; max-width: 320px;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.consent-title { font-size: 15px; font-weight: 600; color: var(--fg); }
+.consent-body { font-size: 13px; color: var(--fg-muted); line-height: 1.45; }
+.consent-body strong { color: var(--warn); font-weight: 600; }
+.consent-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; }
+.consent-cancel, .consent-allow {
+  border: none; border-radius: 999px; padding: 7px 16px;
+  font-size: 13px; cursor: pointer;
+}
+.consent-cancel { background: rgba(255, 255, 255, 0.1); color: var(--fg); }
+.consent-allow  { background: var(--accent); color: #fff; font-weight: 600; }
 
 /* ── ask row ────────────────────────────────────────────── */
 .cb-ask {
@@ -212,6 +245,9 @@ body {
   box-shadow: 0 8px 30px rgba(0, 0, 0, 0.5);
   font-size: 13px;
 }
+/* The `hidden` attribute must win over `display: flex` (the UA rule is
+   weaker than a class selector), or the pill shows on every launch. */
+.confirm-pill[hidden] { display: none; }
 .confirm-countdown { color: var(--accent); font-weight: 700; font-variant-numeric: tabular-nums; }
 .confirm-cancel, .confirm-now {
   border: none; border-radius: 999px; padding: 5px 12px;

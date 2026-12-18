@@ -698,6 +698,17 @@ impl CommandQueue {
         out
     }
 
+    /// The next command without taking it (drive mode peeks before the
+    /// wait gate).
+    pub fn peek(&self) -> Option<&WireCommand> {
+        self.pending.front()
+    }
+
+    /// Take the next command, in order.
+    pub fn pop(&mut self) -> Option<WireCommand> {
+        self.pending.pop_front()
+    }
+
     /// Drop everything unprocessed; returns how many were dropped.
     pub fn clear(&mut self) -> usize {
         let dropped = self.pending.len();

@@ -13,6 +13,10 @@ pub struct Config {
     /// dry-run | background | drive | guide (dry-run is the protocol default).
     pub mode: String,
     pub shortcuts: ShortcutsConfig,
+    /// Drive consent (spec 3.7): the user confirmed that Freefall may move
+    /// the real mouse and keyboard. Granted once through the Command Box
+    /// consent dialog; drive mode stays refused until then.
+    pub drive_consent: bool,
 }
 
 impl Default for Config {
@@ -22,6 +26,7 @@ impl Default for Config {
             provider: ProviderConfig::default(),
             mode: "dry-run".to_string(),
             shortcuts: ShortcutsConfig::default(),
+            drive_consent: false,
         }
     }
 }

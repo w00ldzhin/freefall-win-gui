@@ -7,9 +7,14 @@
 //!   60 s, FREEFALL_EXIT_WITH_APP, 200 log lines kept for errors).
 //! - Brain side: `src/freefall/cli.py::cmd_serve`, `src/freefall/server/__init__.py`.
 //!
-//! TODO(sprint-4): owner-proof verification — the client must check
-//! HMAC-SHA256(token, "freefall owner brain\n" + nonce) from session.created
-//! before acting on anything the brain sends ("brain not verified" rule).
+//! Owner handshake (Sprint 4, spec 3.3): the child brain gets a fresh random
+//! `FREEFALL_OWNER_TOKEN` in its environment. The client proves the token in
+//! `session.create` (owner_proof is HMAC-SHA256 of the token over the app role
+//! label and a fresh nonce), and the session router checks the brain's answer
+//! in `session.created` (the brain role label, constant-time comparison)
+//! before acting on anything it sends. The token itself never crosses the
+//! socket, and the two role labels keep one side's proof from being replayed
+//! as the other's.
 
 use crate::config::Config;
 use rand::RngCore;
@@ -150,6 +155,7 @@ impl BrainSupervisor {
         port: u16,
         provider_spec: &str,
         serve_args: &[String],
+        owner_token: &str,
         keys: &[(String, String)],
     ) -> Result<Child, String> {
         let mut cmd = Command::new(python);
@@ -170,12 +176,12 @@ impl BrainSupervisor {
         ]);
         cmd.args(serve_args);
         cmd.env("FREEFALL_EXIT_WITH_APP", "1");
-        // TODO(sprint-4): the owner handshake — set FREEFALL_OWNER_TOKEN here
-        // and verify the brain's owner_proof in session.created. Until the
-        // client sends a proof, a token-bound brain would refuse this session
-        // ("this brain serves only the app that started it"), so the token
-        // stays with the supervisor (state.owner_token) and is not passed:
-        // the brain serves local clients on loopback, as when started by hand.
+        // The owner handshake (spec 3.3): the brain reads FREEFALL_OWNER_TOKEN
+        // once and removes it from its environment (server/__init__.py::
+        // take_owner_token). A brain given a token serves only the app holding
+        // it; this client proves the token in session.create and checks the
+        // brain's answer in session.created (owner_proof below).
+        cmd.env(TOKEN_ENV, owner_token);
         for (key, value) in keys {
             cmd.env(key, value);
         }
@@ -254,7 +260,15 @@ impl BrainSupervisor {
         let token = new_owner_token();
         let keys = provider_keys(config);
         let spec = provider_spec(config);
-        let child = Self::spawn(&python, &host, port, &spec, &config.brain.serve_args, &keys)?;
+        let child = Self::spawn(
+            &python,
+            &host,
+            port,
+            &spec,
+            &config.brain.serve_args,
+            &token,
+            &keys,
+        )?;
 
         if !wait_listening(&host, port, START_WAIT).await {
             // TODO: tail the brain log (last 200 lines) and turn it into a
@@ -270,7 +284,8 @@ impl BrainSupervisor {
         state.child = Some(child);
         state.port = Some(port);
         state.owner_token = Some(token);
-        // TODO(sprint-4): set verified after the session.created owner_proof check.
+        // verified flips once the session.created owner_proof checks out
+        // (set_verified from the session router).
         state.verified = false;
         Ok(BrainStatus {
             running: true,
@@ -279,6 +294,23 @@ impl BrainSupervisor {
             provider: None,
             note: None,
         })
+    }
+
+    /// The owner token this client gave the brain it started — for the
+    /// session.create proof. None when this launch started no brain (a Freefall
+    /// brain someone else runs): there is nothing to prove against.
+    pub fn owner_token(&self) -> Option<String> {
+        self.state
+            .lock()
+            .expect("brain state poisoned")
+            .owner_token
+            .clone()
+    }
+
+    /// Mark the brain verified after the session.created owner_proof matched
+    /// (spec 3.3: the client acts on nothing until then).
+    pub fn set_verified(&self, verified: bool) {
+        self.state.lock().expect("brain state poisoned").verified = verified;
     }
 
     /// Stop the brain we started: closing stdin makes it exit
@@ -369,6 +401,58 @@ pub fn new_owner_token() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+// ── owner handshake (HMAC-SHA256, spec 3.3) ─────────────────────────────────
+
+/// The variable the brain reads its token from (and the launcher sets for
+/// the child only — never an argument, file, log or the WebSocket).
+pub const TOKEN_ENV: &str = "FREEFALL_OWNER_TOKEN";
+
+/// Which side of the handshake a proof comes from. The two role labels keep
+/// one side's proof from being replayed as the other's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerRole {
+    /// The client proves the token in `session.create`.
+    App,
+    /// The brain proves the token back in `session.created`.
+    Brain,
+}
+
+impl OwnerRole {
+    fn label(self) -> &'static [u8] {
+        match self {
+            OwnerRole::App => b"freefall owner app\n",
+            OwnerRole::Brain => b"freefall owner brain\n",
+        }
+    }
+}
+
+/// hex HMAC-SHA256(token, role label + nonce): the app's proof for
+/// `session.create` and the brain's answer for `session.created`. The token
+/// itself never crosses the socket, and a program that only holds the port
+/// cannot answer.
+pub fn owner_proof(token: &str, role: OwnerRole, nonce: &str) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let mut message = role.label().to_vec();
+    message.extend_from_slice(nonce.as_bytes());
+    // HMAC accepts any key length (the token is 64 hex chars).
+    let mut mac = <Hmac<Sha256>>::new_from_slice(token.as_bytes())
+        .expect("HMAC-SHA256 accepts any key length");
+    mac.update(&message);
+    mac.finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Whether two proofs are equal, in time that does not depend on where they
+/// differ (constant-time comparison: every byte is compared, no early exit).
+pub fn proofs_match(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 /// %LOCALAPPDATA%\freefall-win-gui\logs\brain.log (rotated like the macOS
 /// ~/Library/Logs/Freefall/brain.log -> brain.1.log; rotation TODO).
 fn log_path() -> PathBuf {
@@ -391,6 +475,33 @@ mod tests {
         // Fresh per call.
         assert_ne!(token, new_owner_token());
     }
+
+    #[test]
+    fn owner_proofs_match_the_brains_own_proofs() {
+        // Computed with the brain's owner_proof (server/__init__.py):
+        // hmac.new(b"t" * 32, b"freefall owner app\n" + b"n" * 32, sha256).hexdigest()
+        let token = "t".repeat(32);
+        let nonce = "n".repeat(32);
+        let app = owner_proof(&token, OwnerRole::App, &nonce);
+        let brain = owner_proof(&token, OwnerRole::Brain, &nonce);
+        assert_eq!(app, PY_APP);
+        assert_eq!(brain, PY_BRAIN);
+        assert!(proofs_match(&app, PY_APP));
+        assert!(!proofs_match(&app, &brain), "the role labels differ");
+        assert!(!proofs_match(&app, "short"), "a different length never matches");
+    }
+
+    #[test]
+    fn a_fresh_nonce_is_valid_for_the_brain() {
+        // server/__init__.py::_valid_nonce: [A-Za-z0-9]{32,128}.
+        let nonce = new_owner_token();
+        assert!((32..=128).contains(&nonce.len()));
+        assert!(nonce.is_ascii() && nonce.chars().all(|c| c.is_alphanumeric()));
+    }
+
+    // Computed with the brain's own owner_proof (server/__init__.py).
+    const PY_APP: &str = "414478ee5e3b3849c5c20943ae231d5df63f434a806eda17eb925f534425b349";
+    const PY_BRAIN: &str = "7347298f512ba4252d77c5c7b308848cf08b82624d70ba197e0e83f342a32351";
 
     /// The port tests must not run in parallel: `bind(0)` can hand one test
     /// the ephemeral port the other just released. CI caught exactly that

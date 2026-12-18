@@ -12,22 +12,30 @@
 //! frames and the event router can execute command batches while the UI
 //! reads events.
 //!
-//! TODO(sprint-2+):
-//! - verify the owner_proof from session.created before the first command;
-//! - typed handling of confirm.request in the UI (sprint 2 pill).
+//! Sprint 4 adds the owner handshake (session.created `owner_proof` checked
+//! before anything the brain sends is acted on), drive mode (real mouse and
+//! keyboard through `drive.rs`), and the user-input hooks (`hooks.rs`: Esc×2
+//! stops everything, a takeover NACKs the run).
+//!
+//! TODO: typed handling of confirm.request in the UI (sprint 2 pill).
 
+use crate::brain::BrainSupervisor;
+use crate::drive::{plan_line, DriveBackend, Mapping};
 use crate::executor::{
-    is_resting_label, plan_background, resolve_element, BackgroundStep, CommandQueue, Executor,
-    Mode, TableStore,
+    check_enabled, check_mode, element_action, is_resting_label, parse, plan_background,
+    resolve_element, BackgroundStep, CommandQueue, Executor, Line, Mode, TableStore,
 };
+use crate::hooks::{Decision, InputArbiter, UserEvent};
 use crate::protocol::{
-    AxElement, AxQuery, CommandResult, Commands, Envelope, LabelUpdated, MediaHeader,
-    SessionCreate, WireCommand,
+    AxElement, AxQuery, CommandResult, Commands, Envelope, InputNack, LabelUpdated, MediaHeader,
+    SessionCreate, SessionCreated, WireCommand,
 };
 use crate::winlist::TargetBinding;
 use futures_util::{SinkExt, StreamExt};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -65,6 +73,21 @@ impl SessionHandle {
         let text = serde_json::to_string(envelope).map_err(|e| e.to_string())?;
         self.send_message(Message::Text(text.into()))
     }
+
+    /// Ask the socket to close: the router's next event ends, it drops the
+    /// session (stopping the capture pipeline and the input monitor).
+    pub fn close(&self) {
+        let _ = self.send_message(Message::Close(None));
+    }
+}
+
+/// The live session plus the mode it was created with. The brain plans
+/// against `session.create`'s mode, so a mode change needs a new session:
+/// the state remembers which mode a handle belongs to.
+#[derive(Clone)]
+pub struct LiveSession {
+    pub handle: SessionHandle,
+    pub mode: Mode,
 }
 
 /// A live session: events from the brain, a send handle, and the screen
@@ -274,6 +297,42 @@ impl Session {
     }
 }
 
+// ── owner handshake (Sprint 4, spec 3.3) ────────────────────────────────────
+
+/// What a `session.created` `owner_proof` means for this client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerCheck {
+    /// The brain proved it is the one this app started: act on it.
+    Verified,
+    /// The proof is missing or wrong: another program answered on the
+    /// brain's port. Block everything and mark the session unverified
+    /// ("brain not verified" before the first frame).
+    Mismatch,
+    /// This launch started no brain (no owner token): there is nothing to
+    /// prove against. Serve the session but keep it marked unverified.
+    UnverifiedExternal,
+}
+
+/// Decide what a `session.created` `owner_proof` means. `expected` is
+/// hex HMAC-SHA256(token, "freefall owner brain\n" + nonce) for the nonce
+/// this client sent in `session.create` — present only when this client
+/// started the brain. Comparison is constant-time ([`crate::brain::proofs_match`]).
+pub fn owner_check(expected: Option<&str>, presented: Option<&str>) -> OwnerCheck {
+    match (expected, presented) {
+        (Some(expected), Some(presented)) => {
+            if crate::brain::proofs_match(presented, expected) {
+                OwnerCheck::Verified
+            } else {
+                OwnerCheck::Mismatch
+            }
+        }
+        // A brain this client started with a token must answer with a proof.
+        (Some(_), None) => OwnerCheck::Mismatch,
+        // This launch started no brain: nothing to prove against.
+        (None, _) => OwnerCheck::UnverifiedExternal,
+    }
+}
+
 /// Execute a batch in Background mode: element lines act through UIA
 /// patterns (never the pointer), no-input lines ack as noop, everything
 /// else is refused honestly (raw coordinate input needs the message-posting
@@ -410,11 +469,32 @@ fn emit_overlay_clicks(app: &AppHandle, cmds: &[WireCommand], results: &[Command
     }
 }
 
-/// Route brain events until the session closes (Sprint 1.2 + 2.1 + 2.2):
+/// Everything the router needs beyond the socket (Sprint 4): the owner
+/// handshake (the expected brain proof, or None when this launch started no
+/// brain), the input monitor (Esc×2 / takeover), and the drive consent flag.
+pub struct RouterContext {
+    /// hex HMAC-SHA256(token, "freefall owner brain\n" + nonce) for the
+    /// nonce this client sent — present only when it started the brain.
+    pub expected_brain_proof: Option<String>,
+    /// Marked verified once the brain's proof matches (spec 3.3).
+    pub brain: Arc<BrainSupervisor>,
+    /// The low-level input monitor, kept alive by the router (dropping it
+    /// takes the hooks off). None when the hooks could not be installed.
+    pub monitor: Option<crate::hooks::Monitor>,
+    /// The monitor's event stream.
+    pub user_events: Option<mpsc::UnboundedReceiver<UserEvent>>,
+    /// Drive consent from the config (spec 3.7: drive needs consent).
+    pub drive_consent: bool,
+    /// The Stop button's request (UI fallback for Esc×2): the router lets go
+    /// of held input and drops the queue. The command itself sends the nack.
+    pub ui_stop: Arc<AtomicBool>,
+}
+
+/// Route brain events until the session closes (Sprint 1.2 + 2.1 + 2.2 + 4):
 ///
-/// - `computer.commands` → pending queue → dry-run executor or Background
-///   UIA act → `computer.command.results` back to the brain, planned steps
-///   + results + overlay click markers to the UI;
+/// - `computer.commands` → pending queue → dry-run executor, Background UIA
+///   act, or Drive SendInput → `computer.command.results` back to the brain,
+///   planned steps + results + overlay click markers to the UI;
 /// - `computer.label.updated` with a resting label (`Listening`/`Paused`) →
 ///   drop the pending queue (protocol: a client drops its pending commands
 ///   and releases held input on it);
@@ -426,20 +506,37 @@ fn emit_overlay_clicks(app: &AppHandle, cmds: &[WireCommand], results: &[Command
 ///   frame's `seq`, plus `client.state` with `frontmost_app` (the target's
 ///   name only when it is frontmost) and the pointer;
 /// - `task.updated`, `say`, `error`, `confirm.request`, `session.created` →
-///   straight to the UI.
+///   straight to the UI;
+/// - the user's input (Sprint 4): Esc twice stops everything and NACKs the
+///   queue with scope `escape`; other user input while the agent works NACKs
+///   it with scope `user-input`. Both let go of held keys/buttons first.
+///
+/// Owner handshake (spec 3.3): when this client started the brain, nothing
+/// but `session.created` is acted on until the brain's `owner_proof` matches
+/// — a wrong or missing proof closes the session ("brain not verified").
 ///
 /// The router owns the Session: when the session closes it drops, which
 /// stops the capture pipeline through `CaptureTask::drop`.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_event_router(
     app: AppHandle,
     mut session: Session,
     mode: Mode,
     target: Option<RouterTarget>,
     mut frames: mpsc::UnboundedReceiver<(u32, u32, u32, Option<[f64; 4]>)>,
+    ctx: RouterContext,
 ) {
+    let RouterContext {
+        expected_brain_proof,
+        brain,
+        monitor,
+        user_events,
+        drive_consent,
+        ui_stop,
+    } = ctx;
     let executor = Executor;
     let mut queue = CommandQueue::new();
-    let clock = std::time::Instant::now();
+    let clock = Instant::now();
     let mut last_frame: Option<(u32, u32, u32, Option<[f64; 4]>)> = None;
     let mut last_table_built: Option<std::time::Instant> = None;
     let mut table_serial: u32 = 0;
@@ -449,11 +546,77 @@ pub fn spawn_event_router(
     // The capture pipeline ended (fail-closed private mode, or the session
     // closed): keep routing events, stop frame tracking.
     let mut frames_active = true;
+    // Sprint 4: the input arbiter (Esc×2 / takeover), the recent frame
+    // mappings drive commands plan against, and the SendInput backend.
+    let mut arbiter = InputArbiter::new();
+    let mut user_events = user_events;
+    let mut frames_ring: VecDeque<(u32, Mapping)> = VecDeque::new();
+    let mut drive = if mode == Mode::Drive {
+        Some(DriveBackend::new())
+    } else {
+        None
+    };
+    // Owner gate: an external brain (no token of ours) is served at once
+    // (macOS mayTalk); a brain this client started must prove itself first.
+    let mut gate_open = expected_brain_proof.is_none();
+    let mut owner_done = false;
+    // Keep the monitor alive for the whole session (dropping it unhooks).
+    let _monitor = monitor;
     tokio::spawn(async move {
         loop {
+            // The user's emergency stop (Esc×2) and takeover: drain the
+            // input monitor, let go of held input, NACK the queue. Takeover
+            // applies while the agent works (dry-run and drive); Esc×2 in
+            // every mode (the arbiter handles both).
+            let busy = matches!(mode, Mode::DryRun | Mode::Drive)
+                && (!queue.is_empty()
+                    || drive.as_ref().is_some_and(|d| !d.held().is_empty()));
+            if let Some(decision) = drain_user_decision(&mut arbiter, &mut user_events, busy) {
+                handle_user_decision(&app, &session, decision, &mut queue, &mut drive, clock).await;
+            }
+
+            // The Stop button (UI fallback for Esc×2): let go of held input
+            // and drop the queue. The command already sent the nack, so no
+            // second one here.
+            if ui_stop.swap(false, Ordering::Relaxed) {
+                let released = release_held(&mut drive).await;
+                let dropped = queue.drain();
+                log::info!(
+                    "Stop button: released {released:?}, dropped {} command(s)",
+                    dropped.len()
+                );
+            }
+
+            // Drive mode: process the pending queue incrementally (wait
+            // gates, a user check before every command, SendInput per line).
+            if mode == Mode::Drive && !queue.is_empty() {
+                run_drive_queue(
+                    &app,
+                    &session,
+                    target.as_ref(),
+                    drive_consent,
+                    &mut queue,
+                    &mut drive,
+                    &mut arbiter,
+                    &mut user_events,
+                    &frames_ring,
+                    &table_store,
+                    last_frame,
+                    clock,
+                )
+                .await;
+            }
+
             tokio::select! {
                 event = session.next_event() => {
                     let Some(event) = event else { break };
+                    // Owner gate: before the brain is verified only
+                    // session.created counts (no command, AX query or
+                    // confirmation from it runs).
+                    if !gate_open && event.kind != "session.created" {
+                        log::warn!("dropping {} before the brain is verified", event.kind);
+                        continue;
+                    }
                     match event.kind.as_str() {
                         "computer.commands" => {
                             let batch: Commands = match serde_json::from_value(event.data) {
@@ -464,6 +627,13 @@ pub fn spawn_event_router(
                                 }
                             };
                             queue.push_batch(batch.cmds);
+                            if mode == Mode::Drive {
+                                // Drive: the queue is processed
+                                // incrementally at the top of the loop (wait
+                                // gates, a user check before every command,
+                                // SendInput per line).
+                                continue;
+                            }
                             let cmds = queue.drain();
                             let now = clock.elapsed().as_secs_f64();
                             let results = if mode == Mode::Background {
@@ -600,8 +770,51 @@ pub fn spawn_event_router(
                             let _ = app.emit("agent:confirm", event.data);
                         }
                         "session.created" => {
-                            // TODO(sprint-4): verify owner_proof before acting on the brain.
-                            let _ = app.emit("agent:state", event.data);
+                            if owner_done {
+                                continue; // one per session (macOS ClientSession.created)
+                            }
+                            let created: SessionCreated =
+                                match serde_json::from_value(event.data.clone()) {
+                                    Ok(created) => created,
+                                    Err(e) => {
+                                        log::warn!("session.created: {e}");
+                                        continue;
+                                    }
+                                };
+                            match owner_check(
+                                expected_brain_proof.as_deref(),
+                                created.owner_proof.as_deref(),
+                            ) {
+                                OwnerCheck::Verified => {
+                                    // The brain proved it is the one this app
+                                    // started: act on it from now on.
+                                    owner_done = true;
+                                    gate_open = true;
+                                    brain.set_verified(true);
+                                    log::info!("brain owner handshake verified");
+                                    let _ = app.emit("agent:state", &event.data);
+                                }
+                                OwnerCheck::Mismatch => {
+                                    // Another program answered on the brain's
+                                    // port: nothing was sent to it, close.
+                                    log::error!("brain not verified: owner proof mismatch");
+                                    let _ = app.emit(
+                                        "agent:error",
+                                        serde_json::json!({
+                                            "code": "owner_unverified",
+                                            "message": "Another program answered on the brain's port and could not prove it is the brain Freefall started; nothing was sent to it.",
+                                        }),
+                                    );
+                                    break;
+                                }
+                                OwnerCheck::UnverifiedExternal => {
+                                    // This launch started no brain: serve it,
+                                    // marked unverified (spec 3.3.5).
+                                    owner_done = true;
+                                    gate_open = true;
+                                    let _ = app.emit("agent:state", &event.data);
+                                }
+                            }
                         }
                         other => {
                             log::debug!("event {other} passed through to the UI");
@@ -618,6 +831,39 @@ pub fn spawn_event_router(
                         continue;
                     };
                     last_frame = Some((seq, w, h, region));
+                    // Sprint 4: record the frame mapping drive commands plan
+                    // against (a small ring — the brain plans against a
+                    // recent frame, and a command may arrive a tick later).
+                    let mapping = Mapping {
+                        region: region.unwrap_or_else(crate::winlist::win32::primary_bounds),
+                        frame: [w, h],
+                    };
+                    frames_ring.push_back((seq, mapping));
+                    while frames_ring.len() > 8 {
+                        frames_ring.pop_front();
+                    }
+                    // Drive mode without a bound target: still report what
+                    // the agent holds (client.state.held), throttled to one
+                    // per second like the element table below.
+                    if mode == Mode::Drive && target.is_none() {
+                        if last_table_built
+                            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1))
+                        {
+                            last_table_built = Some(std::time::Instant::now());
+                            let (cx, cy) = crate::winlist::win32::cursor_pos();
+                            let held = drive.as_ref().map(|d| d.held()).unwrap_or_default();
+                            let state = serde_json::json!({
+                                "held": held,
+                                "frontmost_app": serde_json::Value::Null,
+                                "pointer": { "x": cx, "y": cy },
+                            });
+                            let _ = session.handle().send_envelope(&Envelope::client(
+                                "client.state",
+                                state,
+                            ));
+                        }
+                        continue;
+                    }
                     // A bound target: a fresh element table for the frame,
                     // throttled to one per second.
                     let Some(router_target) = &target else { continue };
@@ -668,8 +914,9 @@ pub fn spawn_event_router(
                             }
                             // client.state: the target's name only when it
                             // is frontmost; another app's name never leaves.
+                            // held: what the agent holds in drive mode.
                             let state = serde_json::json!({
-                                "held": [],
+                                "held": drive.as_ref().map(|d| d.held()).unwrap_or_default(),
                                 "frontmost_app": crate::uia::frontmost_app_name(
                                     frontmost.then_some(binding),
                                     binding,
@@ -690,4 +937,436 @@ pub fn spawn_event_router(
         }
         log::info!("event router ended: session closed");
     });
+}
+
+// ── user input: Esc×2 and takeover (Sprint 4) ───────────────────────────────
+
+/// Drain the user's input events into the arbiter; return the strongest
+/// decision (KillAll over Interrupt; None when there is nothing to act on).
+fn drain_user_decision(
+    arbiter: &mut InputArbiter,
+    user_events: &mut Option<mpsc::UnboundedReceiver<UserEvent>>,
+    agent_busy: bool,
+) -> Option<Decision> {
+    let mut strongest: Option<Decision> = None;
+    if let Some(rx) = user_events.as_mut() {
+        while let Ok(e) = rx.try_recv() {
+            match arbiter.observe(e, agent_busy) {
+                Decision::KillAll => strongest = Some(Decision::KillAll),
+                Decision::Interrupt if strongest.is_none() => strongest = Some(Decision::Interrupt),
+                _ => {}
+            }
+        }
+    }
+    strongest
+}
+
+/// A user decision (Esc×2 or takeover): let go of everything the agent holds
+/// (a held button goes back to where it went down), NACK the pending commands
+/// with the matching scope, and report the interruption to the UI.
+async fn handle_user_decision(
+    app: &AppHandle,
+    session: &Session,
+    decision: Decision,
+    queue: &mut CommandQueue,
+    drive: &mut Option<DriveBackend>,
+    clock: Instant,
+) {
+    let released = release_held(drive).await;
+    // Drop the queue: those commands report as interrupted.
+    let cmd_ids: Vec<String> = queue.drain().into_iter().map(|c| c.cmd_id).collect();
+    let at = clock.elapsed().as_secs_f64();
+    let results: Vec<CommandResult> = cmd_ids
+        .iter()
+        .map(|id| CommandResult {
+            cmd_id: id.clone(),
+            ok: false,
+            at,
+            error: Some("bad_command: interrupted by the user".into()),
+            observed: None,
+        })
+        .collect();
+    let scope = if decision == Decision::KillAll {
+        "escape"
+    } else {
+        "user-input"
+    };
+    let nack = InputNack {
+        scope: scope.to_string(),
+        cmd_ids: cmd_ids.clone(),
+        released: released.clone(),
+    };
+    if session
+        .handle()
+        .send_envelope(&Envelope::client(
+            "computer.input.nack",
+            serde_json::to_value(&nack).unwrap_or_default(),
+        ))
+        .is_err()
+    {
+        log::info!("nack send failed: session closed");
+    }
+    if !results.is_empty() {
+        let _ = session.handle().send_envelope(&Envelope::client(
+            "computer.command.results",
+            serde_json::json!({ "results": results }),
+        ));
+    }
+    let _ = app.emit(
+        "agent:nack",
+        serde_json::json!({ "scope": scope, "released": released }),
+    );
+    log::info!("user {scope}: dropped {} command(s)", cmd_ids.len());
+}
+
+/// Let go of every key and button the agent holds (a stop does: a held
+/// button moves back to where it went down first). A failure is logged,
+/// never fatal.
+async fn release_held(drive: &mut Option<DriveBackend>) -> Vec<String> {
+    let Some(mut backend) = drive.take() else {
+        return Vec::new();
+    };
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let r = backend.let_go();
+        (r, backend)
+    })
+    .await;
+    match outcome {
+        Ok((Ok(names), b)) => {
+            *drive = Some(b);
+            names
+        }
+        Ok((Err(e), b)) => {
+            *drive = Some(b);
+            log::warn!("release failed: {e}");
+            Vec::new()
+        }
+        Err(e) => {
+            log::warn!("release task: {e}");
+            Vec::new()
+        }
+    }
+}
+
+// ── drive-mode command execution (Sprint 4) ─────────────────────────────────
+
+/// Run the pending drive-mode queue through SendInput. Processes commands one
+/// at a time: a user check before each (a takeover or Esc×2 stops the run),
+/// a `wait` sleeps in small increments (staying responsive to the emergency
+/// stop), and every result goes back to the brain as it completes.
+#[allow(clippy::too_many_arguments)]
+async fn run_drive_queue(
+    app: &AppHandle,
+    session: &Session,
+    target: Option<&RouterTarget>,
+    drive_consent: bool,
+    queue: &mut CommandQueue,
+    drive: &mut Option<DriveBackend>,
+    arbiter: &mut InputArbiter,
+    user_events: &mut Option<mpsc::UnboundedReceiver<UserEvent>>,
+    frames_ring: &VecDeque<(u32, Mapping)>,
+    table_store: &TableStore,
+    last_frame: Option<(u32, u32, u32, Option<[f64; 4]>)>,
+    clock: Instant,
+) {
+    loop {
+        // The user moves first: a takeover or Esc×2 since the last command
+        // NACKs the rest, which then never run.
+        let busy = !queue.is_empty() || drive.as_ref().is_some_and(|d| !d.held().is_empty());
+        if let Some(decision) = drain_user_decision(arbiter, user_events, busy) {
+            handle_user_decision(app, session, decision, queue, drive, clock).await;
+            return;
+        }
+        let Some(head) = queue.peek() else { return };
+        let now = clock.elapsed().as_secs_f64();
+        // A `wait` is real time, but the emergency stop must not wait for it:
+        // sleep in small increments, polling the user's input.
+        if let Ok(Line::Wait { ms }) = parse(&head.line) {
+            let mut left = ms;
+            while left > 0 {
+                let busy =
+                    !queue.is_empty() || drive.as_ref().is_some_and(|d| !d.held().is_empty());
+                if let Some(decision) = drain_user_decision(arbiter, user_events, busy) {
+                    handle_user_decision(app, session, decision, queue, drive, clock).await;
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(left.min(50))).await;
+                left = left.saturating_sub(50);
+            }
+            let cmd = queue.pop().expect("peeked above");
+            let result = CommandResult {
+                cmd_id: cmd.cmd_id.clone(),
+                ok: true,
+                at: now,
+                error: None,
+                observed: Some(serde_json::json!({ "via": "noop" })),
+            };
+            send_drive_result(app, session, &cmd, &result, table_store).await;
+            continue;
+        }
+        let cmd = queue.pop().expect("peeked above");
+        let result = execute_drive_command(
+            &cmd,
+            drive_consent,
+            target,
+            drive,
+            frames_ring,
+            table_store,
+            last_frame,
+            now,
+        )
+        .await;
+        send_drive_result(app, session, &cmd, &result, table_store).await;
+    }
+}
+
+/// Send one drive command's result and report it to the UI (planned step,
+/// result, overlay click marker).
+async fn send_drive_result(
+    app: &AppHandle,
+    session: &Session,
+    cmd: &WireCommand,
+    result: &CommandResult,
+    table_store: &TableStore,
+) {
+    if session
+        .handle()
+        .send_envelope(&Envelope::client(
+            "computer.command.results",
+            serde_json::json!({ "results": [result] }),
+        ))
+        .is_err()
+    {
+        log::info!("results send failed: session closed");
+    }
+    let _ = app.emit("agent:planned", &[cmd]);
+    let _ = app.emit("agent:results", &[result]);
+    emit_overlay_clicks(app, std::slice::from_ref(cmd), std::slice::from_ref(result), table_store);
+}
+
+/// Execute one drive-mode command: mode gate first, then element lines
+/// through UIA, `release all` and coordinate/keyboard lines through
+/// SendInput. Returns the result (ok / error / observed).
+#[allow(clippy::too_many_arguments)]
+async fn execute_drive_command(
+    cmd: &WireCommand,
+    drive_consent: bool,
+    target: Option<&RouterTarget>,
+    drive: &mut Option<DriveBackend>,
+    frames_ring: &VecDeque<(u32, Mapping)>,
+    table_store: &TableStore,
+    last_frame: Option<(u32, u32, u32, Option<[f64; 4]>)>,
+    now: f64,
+) -> CommandResult {
+    let result = |ok: bool, error: Option<&str>, observed: Option<serde_json::Value>| CommandResult {
+        cmd_id: cmd.cmd_id.clone(),
+        ok,
+        at: now,
+        error: error.map(str::to_string),
+        observed,
+    };
+    let line = match parse(&cmd.line) {
+        Ok(line) => line,
+        Err(_) => return result(false, Some("bad_command"), None),
+    };
+    // No-input lines ack as noop before the gate (upstream order).
+    if !line.posts_input() {
+        return result(true, None, Some(serde_json::json!({ "via": "noop" })));
+    }
+    let cmd_mode = cmd.mode.as_deref().and_then(Mode::parse);
+    if let Err(reason) = check_mode(Mode::Drive, cmd_mode, drive_consent, target.is_some()) {
+        return result(false, Some(&reason), None);
+    }
+    // Element lines act through UIA patterns (as in background mode).
+    if line.is_element() {
+        return run_drive_element(cmd, &line, target, table_store, last_frame, now).await;
+    }
+    // `release all`: let go of everything, ending a drag where the pointer is.
+    if let Line::Release { key } = &line {
+        if key == "all" {
+            let released = release_all_held(drive).await;
+            return result(
+                true,
+                None,
+                Some(serde_json::json!({ "via": "hid-events", "released": released })),
+            );
+        }
+    }
+    // Opening apps and copying regions is not posted in drive mode yet.
+    if matches!(line, Line::Open { .. } | Line::Copy { .. }) {
+        return result(
+            false,
+            Some("bad_command: this client cannot open apps or copy regions in drive mode yet"),
+            None,
+        );
+    }
+    // Coordinate/keyboard lines: plan against the frame, post through SendInput.
+    let seq = match cmd.frame_seq.or(cmd.seq) {
+        Some(s) => s,
+        None => return result(false, Some("no_frame_mapping"), None),
+    };
+    let mapping = match frames_ring.iter().find(|(s, _)| *s == seq).map(|(_, m)| *m) {
+        Some(m) => m,
+        None => return result(false, Some("no_frame_mapping"), None),
+    };
+    let events = match plan_line(&line, &mapping) {
+        Ok(events) => events,
+        Err(e) => return result(false, Some(&e), None),
+    };
+    let mut backend = drive.take().unwrap_or_default();
+    let target_binding = target.map(|t| t.binding);
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let via = backend.post(&events, target_binding);
+        (via, backend)
+    })
+    .await;
+    match outcome {
+        Ok((Ok(via), b)) => {
+            *drive = Some(b);
+            result(true, None, Some(serde_json::json!({ "via": via })))
+        }
+        Ok((Err(e), b)) => {
+            *drive = Some(b);
+            result(false, Some(&e), None)
+        }
+        Err(e) => {
+            log::error!("drive task failed: {e}");
+            result(false, Some("input: drive task failed"), None)
+        }
+    }
+}
+
+/// `release all` through the backend: let go of everything (a drag ends where
+/// the pointer is). Returns the names released.
+async fn release_all_held(drive: &mut Option<DriveBackend>) -> Vec<String> {
+    let Some(mut backend) = drive.take() else {
+        return Vec::new();
+    };
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let r = backend.release_all();
+        (r, backend)
+    })
+    .await;
+    match outcome {
+        Ok((Ok(names), b)) => {
+            *drive = Some(b);
+            names
+        }
+        Ok((Err(e), b)) => {
+            *drive = Some(b);
+            log::warn!("release failed: {e}");
+            Vec::new()
+        }
+        Err(e) => {
+            log::warn!("release task: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// One element line (`#N`) in drive mode: act through UIA patterns, exactly
+/// as background mode does (the pointer never moves).
+async fn run_drive_element(
+    cmd: &WireCommand,
+    line: &Line,
+    target: Option<&RouterTarget>,
+    table_store: &TableStore,
+    last_frame: Option<(u32, u32, u32, Option<[f64; 4]>)>,
+    now: f64,
+) -> CommandResult {
+    let result = |ok: bool, error: Option<&str>, observed: Option<serde_json::Value>| CommandResult {
+        cmd_id: cmd.cmd_id.clone(),
+        ok,
+        at: now,
+        error: error.map(str::to_string),
+        observed,
+    };
+    let n = match line {
+        Line::PressElement { n } | Line::TypeElement { n, .. } | Line::FocusElement { n } => *n,
+        _ => return result(false, Some("bad_command: not an element line"), None),
+    };
+    let element = match resolve_element(table_store, cmd, n) {
+        Ok(element) => element,
+        Err(reason) => return result(false, Some(&reason), None),
+    };
+    let action = match element_action(line) {
+        Some(action) => action,
+        None => return result(false, Some("bad_command: not an element line"), None),
+    };
+    if let Err(reason) = check_enabled(&element, &action) {
+        return result(false, Some(&reason), None);
+    }
+    // The frame the element rects were read into: without it the rects mean
+    // nothing.
+    let Some((_, w, h, region)) = last_frame else {
+        return result(false, Some("no_frame_mapping"), None);
+    };
+    let Some(binding) = target.map(|t| t.binding) else {
+        return result(false, Some("no_target_app"), None);
+    };
+    let frame = [w, h];
+    let region = region.unwrap_or_else(crate::winlist::win32::primary_bounds);
+    let read_back = serde_json::json!({
+        "role": element.role,
+        "title": element.title,
+        "label": element.label,
+    });
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let _com = crate::winapi::ComGuard::new()?;
+        crate::uia::win32::act_element(binding, &element, action, region, frame)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(via)) => result(
+            true,
+            None,
+            Some(serde_json::json!({ "via": via, "element": read_back })),
+        ),
+        Ok(Err(e)) => result(false, Some(&e), None),
+        Err(e) => result(false, Some(&e.to_string()), None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brain::{owner_proof, OwnerRole};
+
+    #[test]
+    fn owner_check_verifies_a_matching_brain_proof() {
+        let token = "t".repeat(32);
+        let nonce = "n".repeat(32);
+        let expected = owner_proof(&token, OwnerRole::Brain, &nonce);
+        assert_eq!(
+            owner_check(Some(&expected), Some(&expected)),
+            OwnerCheck::Verified,
+            "the brain proved it is the one this app started"
+        );
+    }
+
+    #[test]
+    fn owner_check_refuses_a_wrong_missing_or_replayed_proof() {
+        let token = "t".repeat(32);
+        let nonce = "n".repeat(32);
+        let expected = owner_proof(&token, OwnerRole::Brain, &nonce);
+        // A wrong proof: another program answered on the port.
+        let other = owner_proof(&token, OwnerRole::Brain, &"m".repeat(32));
+        assert_eq!(owner_check(Some(&expected), Some(&other)), OwnerCheck::Mismatch);
+        // No proof at all from a brain this client started with a token.
+        assert_eq!(owner_check(Some(&expected), None), OwnerCheck::Mismatch);
+        // The app's own proof replayed as the brain's: the role labels differ.
+        let app_proof = owner_proof(&token, OwnerRole::App, &nonce);
+        assert_eq!(
+            owner_check(Some(&expected), Some(&app_proof)),
+            OwnerCheck::Mismatch
+        );
+    }
+
+    #[test]
+    fn owner_check_serves_an_external_brain_unverified() {
+        // This launch started no brain: nothing to prove against.
+        assert_eq!(owner_check(None, None), OwnerCheck::UnverifiedExternal);
+        // Even a proof that matches nothing is not a mismatch: we never asked.
+        assert_eq!(owner_check(None, Some("whatever")), OwnerCheck::UnverifiedExternal);
+    }
 }

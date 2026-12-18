@@ -4,11 +4,11 @@
 //! task submission, confirmations, doctor. The session itself (session.rs)
 //! is wired in sprint-1; until then task commands report that plainly.
 
-use crate::brain::{BrainStatus, BrainSupervisor};
+use crate::brain::{new_owner_token, owner_proof, BrainStatus, BrainSupervisor, OwnerRole};
 use crate::config::Config;
 use crate::executor::Mode;
 use crate::protocol::{Envelope, SessionCreate};
-use crate::session::{spawn_event_router, RouterTarget, Session, SessionHandle};
+use crate::session::{spawn_event_router, RouterContext, RouterTarget, Session, SessionHandle};
 use crate::AppState;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,15 +67,18 @@ fn brain_url(config: &Config) -> String {
 
 /// The session.create for the client: dry-run and guide always, background
 /// when a target app is bound (it acts through UIA patterns, never the
-/// pointer; drive stays refused until the consent UI). A bound session
-/// captures `app` (only the target's windows, composited on black); an
-/// unbound one captures the full screen. Platform windows. The owner
-/// handshake fields stay empty until sprint 4.
-fn build_session_create(mode: &Mode, _config: &Config, target_app: Option<&str>) -> SessionCreate {
+/// pointer), drive when the user granted consent (real mouse and keyboard).
+/// A bound session captures `app` (only the target's windows, composited on
+/// black); an unbound one captures the full screen. Platform windows. The
+/// owner handshake fields are filled by the caller when it started the brain.
+fn build_session_create(mode: &Mode, config: &Config, target_app: Option<&str>) -> SessionCreate {
     let bound = target_app.is_some();
     let mut modes = vec!["dry-run".to_string(), "guide".to_string()];
     if bound {
         modes.push("background".to_string());
+    }
+    if config.drive_consent {
+        modes.push("drive".to_string());
     }
     SessionCreate {
         client: Some(format!(
@@ -88,12 +91,11 @@ fn build_session_create(mode: &Mode, _config: &Config, target_app: Option<&str>)
         modes,
         mode: mode.as_str().to_string(),
         input_backend: Some(
-            if *mode == Mode::Guide {
-                "none"
-            } else if *mode == Mode::Background {
-                "uia"
-            } else {
-                "dry-run"
+            match mode {
+                Mode::Guide => "none",
+                Mode::Background => "uia",
+                Mode::Drive => "hid-events",
+                Mode::DryRun => "dry-run",
             }
             .to_string(),
         ),
@@ -102,7 +104,7 @@ fn build_session_create(mode: &Mode, _config: &Config, target_app: Option<&str>)
         // are served from sprint 2.1 (the router answers them regardless —
         // the capabilities gate only the brain's requests).
         capabilities: vec![],
-        drive_consent: None,
+        drive_consent: Some(config.drive_consent),
         capture: Some(if bound { "app" } else { "screen" }.to_string()),
         confirmations: Some(true),
         platform: Some("windows".to_string()),
@@ -116,6 +118,17 @@ fn build_session_create(mode: &Mode, _config: &Config, target_app: Option<&str>)
 #[tauri::command]
 pub fn list_target_apps() -> Result<Vec<crate::winlist::AppEntry>, String> {
     list_target_apps_impl()
+}
+
+/// Minimize the Command Box window (the × button). A system tray lands in a
+/// later sprint; until then this minimizes to the taskbar.
+#[tauri::command]
+pub fn minimize_window(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager;
+    if let Some(win) = app.get_webview_window("main") {
+        win.minimize().map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// The overlay window's screen rect (the primary monitor): the overlay
@@ -207,11 +220,14 @@ pub async fn send_task(
             }
             Mode::Background
         }
+        // Drive moves the real mouse and keyboard: it needs the user's
+        // consent (spec 3.7), granted through the Command Box dialog.
         Some("drive") => {
-            return Err(
-                "drive mode needs the app's consent flow, which this client does not have yet"
-                    .to_string(),
-            )
+            let consent = state.config.lock().map_err(|e| e.to_string())?.drive_consent;
+            if !consent {
+                return Err("drive needs consent: confirm it in the dialog".to_string());
+            }
+            Mode::Drive
         }
         Some(other) => return Err(format!("unknown mode {other}")),
     };
@@ -236,12 +252,34 @@ async fn ensure_session(
     target: Option<RouterTarget>,
 ) -> Result<SessionHandle, String> {
     let existing = arc.session.lock().map_err(|e| e.to_string())?.clone();
-    if let Some(handle) = existing {
-        return Ok(handle);
+    if let Some(live) = existing {
+        if live.mode == *mode {
+            return Ok(live.handle);
+        }
+        // The mode changed: the brain plans against session.create's mode,
+        // so the old session must go. Closing it ends its router, which drops
+        // the capture pipeline and the input monitor.
+        log::info!(
+            "mode {} -> {}: starting a new session",
+            live.mode.as_str(),
+            mode.as_str()
+        );
+        live.handle.close();
     }
     let config = arc.config.lock().map_err(|e| e.to_string())?.clone();
     let url = brain_url(&config);
-    let create = build_session_create(mode, &config, target.as_ref().map(|t| t.name.as_str()));
+    let mut create = build_session_create(mode, &config, target.as_ref().map(|t| t.name.as_str()));
+    // Owner handshake (spec 3.3): prove the token this client gave the brain
+    // it started, and expect the brain's proof back in session.created. A
+    // brain someone else runs gets no proof (the router serves it unverified).
+    let expected_brain_proof = if let Some(token) = arc.brain.owner_token() {
+        let nonce = new_owner_token();
+        create.owner_nonce = Some(nonce.clone());
+        create.owner_proof = Some(owner_proof(&token, OwnerRole::App, &nonce));
+        Some(owner_proof(&token, OwnerRole::Brain, &nonce))
+    } else {
+        None
+    };
     let (frame_tx, frame_rx) =
         tokio::sync::mpsc::unbounded_channel::<(u32, u32, u32, Option<[f64; 4]>)>();
     let session = Session::connect(&url, &create).await?;
@@ -249,8 +287,34 @@ async fn ensure_session(
         .start_capture(CAPTURE_INTERVAL, frame_tx, target.as_ref().map(|t| t.binding))
         .await?;
     let handle = session.handle();
-    spawn_event_router(app.clone(), session, *mode, target, frame_rx);
-    *arc.session.lock().map_err(|e| e.to_string())? = Some(handle.clone());
+    // The input monitor (Esc×2 / takeover); without it the Stop button still
+    // sends the same nack.
+    let (monitor, user_events) = match crate::hooks::Monitor::start() {
+        Ok((monitor, rx)) => (Some(monitor), Some(rx)),
+        Err(e) => {
+            log::warn!("input monitor: {e} (Esc×2 falls back to the Stop button)");
+            (None, None)
+        }
+    };
+    spawn_event_router(
+        app.clone(),
+        session,
+        *mode,
+        target,
+        frame_rx,
+        RouterContext {
+            expected_brain_proof,
+            brain: arc.brain.clone(),
+            monitor,
+            user_events,
+            drive_consent: config.drive_consent,
+            ui_stop: arc.ui_stop.clone(),
+        },
+    );
+    *arc.session.lock().map_err(|e| e.to_string())? = Some(crate::session::LiveSession {
+        handle: handle.clone(),
+        mode: *mode,
+    });
     Ok(handle)
 }
 
@@ -259,7 +323,14 @@ async fn ensure_session(
 /// (protocol: a timeout is a denial).
 #[tauri::command]
 pub fn confirm(state: State<'_, Arc<AppState>>, confirm_id: String, approved: bool) -> Result<(), String> {
-    let handle = { state.session.lock().map_err(|e| e.to_string())?.clone() };
+    let handle = {
+        state
+            .session
+            .lock()
+            .map_err(|e| e.to_string())?
+            .as_ref()
+            .map(|live| live.handle.clone())
+    };
     match handle {
         Some(handle) => handle.send_envelope(&Envelope::client(
             "confirm.reply",
@@ -271,20 +342,47 @@ pub fn confirm(state: State<'_, Arc<AppState>>, confirm_id: String, approved: bo
 
 #[tauri::command]
 pub fn set_mode(state: State<'_, Arc<AppState>>, mode: String) -> Result<(), String> {
-    if Mode::parse(&mode).is_none() {
-        return Err(format!("unknown mode {mode}"));
+    let mode = Mode::parse(&mode).ok_or_else(|| format!("unknown mode {mode}"))?;
+    // Drive needs the user's consent (spec 3.7): the Command Box consent
+    // dialog grants it through set_drive_consent.
+    if mode == Mode::Drive {
+        let consent = state.config.lock().map_err(|e| e.to_string())?.drive_consent;
+        if !consent {
+            return Err("drive needs consent: confirm it in the dialog".to_string());
+        }
     }
     let mut config = state.config.lock().map_err(|e| e.to_string())?;
-    config.mode = mode;
+    config.mode = mode.as_str().to_string();
+    Ok(())
+}
+
+/// The Drive consent dialog's answer (spec 3.7): the user confirms that
+/// Freefall may move the real mouse and keyboard. Granted once, it stays
+/// granted (config.toml); drive mode unlocks with it.
+#[tauri::command]
+pub fn set_drive_consent(state: State<'_, Arc<AppState>>, granted: bool) -> Result<(), String> {
+    let mut config = state.config.lock().map_err(|e| e.to_string())?;
+    config.drive_consent = granted;
+    let path = Config::config_path().ok_or("config path unknown")?;
+    config.save(&path)?;
     Ok(())
 }
 
 /// The Stop button: the Esc×2 equivalent — tell the brain the input was
 /// released with the escape scope; the brain stops the run and settles on a
-/// resting label (which also drops our pending queue, sprint 1.2 rule).
+/// resting label (which also drops our pending queue, sprint 1.2 rule). The
+/// router also lets go of any held drive input (ui_stop).
 #[tauri::command]
 pub fn stop_task(state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    let handle = { state.session.lock().map_err(|e| e.to_string())?.clone() };
+    state.ui_stop.store(true, Ordering::Relaxed);
+    let handle = {
+        state
+            .session
+            .lock()
+            .map_err(|e| e.to_string())?
+            .as_ref()
+            .map(|live| live.handle.clone())
+    };
     match handle {
         Some(handle) => handle.send_envelope(&Envelope::client(
             "computer.input.nack",
@@ -533,7 +631,13 @@ async fn finish_stop(
     if let Some(done) = done {
         let _ = tokio::time::timeout(Duration::from_secs(5), done).await;
     }
-    let handle = { arc.session.lock().map(|h| h.clone()).ok().flatten() };
+    let handle = {
+        arc.session
+            .lock()
+            .map(|s| s.as_ref().map(|live| live.handle.clone()))
+            .ok()
+            .flatten()
+    };
     if let Some(handle) = handle {
         if handle
             .send_envelope(&Envelope::client("input.audio.end", serde_json::json!({})))
