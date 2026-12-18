@@ -1,94 +1,572 @@
-/* freefall-win-gui — Command Box + overlay
-   Тёмная тема по умолчанию, оранжевый акцент Freefall (капля-teardrop).
-   Макет: PopoverView.swift (ширина 360), состояния: freefall-app-states-dark.png */
+/* freefall-win-gui — Command Box + confirm pill + overlay.
+   Дизайн-токены перенесены 1:1 из upstream Theme.swift (dark mode):
+   Palette / Typography / Radius / Space. Макет — PopoverView.swift
+   (ширина 360), компоненты — Components.swift / BuddyViews.swift.
+   Светлая тема (.theme-light) — best-effort перенос light-палитры upstream. */
 
 :root {
-  --accent: #f97316;          /* оранжевый Freefall */
-  --accent-soft: #fdba74;
-  --bg: #17171a;
-  --bg-card: #212126;
-  --fg: #f4f4f5;
-  --fg-muted: #9ca3af;
-  --danger: #ef4444;
-  --ok: #22c55e;
-  --warn: #f59e0b;
+  /* Theme.Palette (dark) */
+  --canopy: #ff7246;
+  --canopy-hi: #ff9c73;
+  --canopy-deep: #f0582b;
+  --canopy-soft: rgba(255, 114, 70, 0.16);
+  --sky: #7eafff;
+  --hold: #ffbb2e;
+  --hold-deep: #e8a010;
+  --cutaway: #ff5577;
+  --landed: #38c98b;
+  --ink: #f3f4f7;
+  --ink2: #a4a9b5;
+  --ink3: #6d7380;
+  --hairline: rgba(255, 255, 255, 0.09);
+  --hairline-strong: rgba(255, 255, 255, 0.16);
+  --surface: #1d1f26;
+  --surface-sunken: #15171c;
+  --stratos: #0e1222;
+
+  /* Фон панели: approximation материала macOS над тёмным рабочим столом
+     (FloatingSurface: material + materialTint 0x1E2028 @ 78%). */
+  --bg: #191b21;
+
+  /* Theme.Radius */
+  --radius-popover: 14px;
+  --radius-card: 10px;
+  --radius-field: 8px;
+  --radius-segment: 7px;
+  --radius-keycap: 5px;
+
+  /* Шрифты: системный UI + моно (SF Pro / SF Mono → Segoe UI / Cascadia). */
+  --font-ui: "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", ui-monospace, monospace;
+
+  /* LEGACY-алиасы (используются settings.css). Буквальные значения,
+     не var()-ссылки, чтобы светлая тема не наследовала тёмные. */
+  --accent: #ff7246;
+  --accent-soft: #ff9c73;
+  --bg-card: #1d1f26;
+  --fg: #f3f4f7;
+  --fg-muted: #a4a9b5;
+  --danger: #ff5577;
+  --ok: #38c98b;
+  --warn: #ffbb2e;
   --radius: 14px;
 }
 
 .theme-light {
-  --bg: #fafafa;
+  /* Theme.Palette (light) */
+  --canopy: #ff6233;
+  --canopy-hi: #ff8f61;
+  --canopy-deep: #e34a1c;
+  --canopy-soft: rgba(255, 98, 51, 0.12);
+  --sky: #5e9bff;
+  --hold: #f2a600;
+  --hold-deep: #d48a00;
+  --cutaway: #e3365a;
+  --landed: #1fa971;
+  --ink: #15171c;
+  --ink2: #5a606c;
+  --ink3: #8c919c;
+  --hairline: rgba(21, 23, 28, 0.1);
+  --hairline-strong: rgba(21, 23, 28, 0.16);
+  --surface: #ffffff;
+  --surface-sunken: #f2f3f5;
+  --stratos: #0e1222;
+  --bg: #f2f3f5;
+
+  --accent: #ff6233;
+  --accent-soft: #ff8f61;
   --bg-card: #ffffff;
-  --fg: #18181b;
-  --fg-muted: #6b7280;
+  --fg: #15171c;
+  --fg-muted: #5a606c;
+  --danger: #e3365a;
+  --ok: #1fa971;
+  --warn: #f2a600;
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
 body {
-  font-family: "Segoe UI", system-ui, sans-serif;
+  font-family: var(--font-ui);
   background: transparent;
-  color: var(--fg);
+  color: var(--ink);
   user-select: none;
+  -webkit-font-smoothing: antialiased;
 }
 
+/* ── панель Command Box (PopoverView: width 360, radius 14, material) ── */
 .command-box {
   width: 360px;
   max-height: 560px;
   margin: 8px;
-  padding: 12px 14px;
-  background: var(--bg);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: var(--radius);
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  background: var(--bg);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-popover);
+  /* FloatingSurface: shadow(black .16, r9, y6) + shadow(black .10, r1, y1) */
+  box-shadow: 0 6px 9px rgba(0, 0, 0, 0.16), 0 1px 1px rgba(0, 0, 0, 0.1);
+  overflow: hidden;
 }
 
-/* ── header ─────────────────────────────────────────────── */
+/* ── header: DropMark(16) + «Freefall» | статус + gear + × ─────────── */
 .cb-header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px 10px;
 }
 
 .cb-brand { display: flex; align-items: center; gap: 8px; }
 
-.cb-logo {
-  width: 18px; height: 18px;
-  border-radius: 50% 50% 50% 0;
-  transform: rotate(-45deg);
-  background: linear-gradient(135deg, var(--accent-soft), var(--accent));
-  border: 2px solid #fff;
+/* DropMark: капля (DropShape) с градиентом canopyHi→canopy→canopyDeep
+   и белой обводкой 1px @ 0.9. Рендерится inline-SVG в index.html. */
+.cb-logo { width: 16px; height: 16px; flex-shrink: 0; display: block; }
+
+.cb-title {
+  font-size: 13px;          /* Typography.headline */
+  font-weight: 600;
+  color: var(--ink);
+  letter-spacing: 0.1px;
 }
 
-.cb-status { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.cb-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
 
+.cb-status { display: inline-flex; align-items: center; gap: 5px; }
+
+/* Точка статуса 6px; цвет = BuddyState.dot / header statusText. */
 .status-dot {
-  width: 8px; height: 8px; border-radius: 50%;
-  background: var(--fg-muted);
+  width: 6px; height: 6px;
+  border-radius: 50%;
+  background: var(--landed);   /* idle → «Ready» (landed) */
+  flex-shrink: 0;
 }
-.status-dot.listening { background: var(--accent); }
-.status-dot.thinking  { background: var(--accent); animation: pulse 1.2s infinite; }
-.status-dot.working   { background: var(--accent); animation: pulse 0.8s infinite; }
-.status-dot.paused    { background: var(--warn); }
-.status-dot.error     { background: var(--danger); }
-.status-dot.done      { background: var(--ok); }
+.status-dot.listening { background: var(--canopy); }
+.status-dot.thinking  { background: var(--canopy); animation: dot-pulse 1.2s ease-in-out infinite; }
+.status-dot.working   { background: var(--canopy); animation: dot-pulse 0.8s ease-in-out infinite; }
+.status-dot.paused    { background: var(--hold); }
+.status-dot.waiting   { background: var(--hold); }
+.status-dot.error     { background: var(--cutaway); }
+.status-dot.done      { background: var(--landed); }
 
-@keyframes pulse { 50% { opacity: 0.35; } }
+#status-label {
+  font-size: 11px;          /* Typography.caption */
+  font-weight: 500;
+  color: var(--ink2);
+}
 
-.cb-header-actions { display: flex; align-items: center; gap: 4px; }
+@keyframes dot-pulse { 50% { opacity: 0.4; } }
 
+/* Иконочные кнопки шапки (gearshape 13px, hit-зона 24×24, ink2). */
 .cb-gear, .cb-min {
-  background: none; border: none; color: var(--fg-muted);
-  font-size: 16px; cursor: pointer;
-  width: 26px; height: 26px; border-radius: 6px;
+  background: none; border: none;
+  color: var(--ink2);
+  width: 24px; height: 24px;
+  border-radius: 6px;
+  cursor: pointer;
   display: inline-flex; align-items: center; justify-content: center;
+  font-size: 14px; line-height: 1;
+  flex-shrink: 0;
 }
-.cb-gear:hover, .cb-min:hover { color: var(--fg); background: rgba(255, 255, 255, 0.08); }
-.cb-min { font-size: 18px; line-height: 1; }
+.cb-gear:hover, .cb-min:hover { color: var(--ink); background: rgba(255, 255, 255, 0.07); }
+.cb-min { font-size: 17px; }
 
-/* ── drive consent modal ─────────────────────────────────── */
+/* ── ask-поле: капсула 40px, surfaceSunken, radius 8 (field) ────────── */
+.cb-ask {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 14px;
+  height: 40px;
+  padding: 0 8px 0 6px;
+  background: var(--surface-sunken);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-field);
+  transition: border-color 0.15s ease;
+}
+.cb-ask:focus-within {
+  border-color: rgba(255, 114, 70, 0.6);
+}
+
+/* Микрофон: 28×28, кольцо canopy + иконка canopy; заливка и пульс —
+   только при удержании PTT (.recording). */
+.cb-mic {
+  position: relative;
+  width: 28px; height: 28px;
+  border-radius: 50%;
+  border: 1.2px solid var(--canopy);
+  background: transparent;
+  color: var(--canopy);
+  cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  flex-shrink: 0;
+  touch-action: none;
+  padding: 0;
+}
+.cb-mic .mic-icon { width: 13px; height: 13px; display: block; }
+.cb-mic.recording {
+  background: var(--canopy);
+  color: #fff;
+  border-color: transparent;
+  /* Кольцо растёт с уровнем громкости (--mic-level из agent:ptt, 0..1). */
+  box-shadow: 0 0 0 calc(2px + var(--mic-level, 0) * 7px)
+              rgba(255, 114, 70, calc(0.25 + var(--mic-level, 0) * 0.3));
+}
+.mic-wave {
+  position: absolute; inset: -3px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 114, 70, 0.55);
+  opacity: 0; pointer-events: none;
+}
+.cb-mic.recording .mic-wave { animation: mic-pulse 1.1s ease-out infinite; }
+@keyframes mic-pulse {
+  0%   { transform: scale(0.85); opacity: 0.9; }
+  100% { transform: scale(1.4); opacity: 0; }
+}
+
+.cb-input {
+  flex: 1; min-width: 0;
+  background: none; border: none; outline: none;
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 13px;          /* Typography.body */
+}
+.cb-input::placeholder { color: var(--ink3); }
+
+/* Бейдж хоткея — Keycap: surface, hairlineStrong, radius 5, mono 11. */
+.cb-hotkey-chip {
+  font-family: var(--font-mono);
+  font-size: 11px;          /* Typography.mono */
+  font-weight: 500;
+  color: var(--ink2);
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-keycap);
+  padding: 0 6px;
+  height: 20px;
+  display: inline-flex; align-items: center;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* ── segmented control режимов (ModeSegments) ───────────────────────── */
+.cb-modes-wrap { padding: 10px 14px 12px; }
+
+.cb-modes {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  background: var(--surface-sunken);
+  border-radius: 9px;
+}
+
+.mode-btn {
+  flex: 1;
+  border: none;
+  border-radius: var(--radius-segment);
+  background: none;
+  color: var(--ink2);            /* неактивная вкладка — приглушённая */
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 400;
+  height: 24px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+/* Активная — приподнятая тёмно-серая плашка (surface) + белый текст. */
+.mode-btn[aria-checked="true"] {
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: 0 1px 1.5px rgba(0, 0, 0, 0.08);
+}
+.mode-btn:disabled { color: var(--ink3); cursor: not-allowed; }
+
+.cb-mode-note {
+  margin-top: 7px;
+  font-size: 12px;          /* Typography.callout */
+  color: var(--ink2);
+  line-height: 1.35;
+}
+
+/* ── target binding (Windows-specific, спека 2.1) ───────────────────── */
+.cb-target { padding: 0 14px 10px; }
+.cb-target-input {
+  width: 100%;
+  background: var(--surface-sunken);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-field);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  padding: 6px 10px;
+  outline: none;
+}
+.cb-target-input::placeholder { color: var(--ink3); }
+.cb-target-input:focus { border-color: rgba(255, 114, 70, 0.5); }
+
+/* ── секция «Now» + карточка задачи ─────────────────────────────────── */
+/* Секция во всю ширину: тонкий разделитель (Divider над now(t) в
+   PopoverView) идёт первым, затем подпись и карточка с отступами 14. */
+.cb-now { display: flex; flex-direction: column; }
+/* `hidden` должен перебивать `display: flex` (правило класса сильнее
+   UA-правила [hidden]), иначе карточка видна при каждом запуске. */
+.cb-now[hidden] { display: none; }
+
+.cb-now-divider {
+  height: 1px;
+  background: var(--hairline);
+  border: none;
+  margin: 0;
+}
+
+.cb-now-body {
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* SectionHeader: caption 11 medium, ink3. */
+.cb-section-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink3);
+}
+
+.cb-now-card {
+  background: var(--surface-sunken);
+  border-radius: var(--radius-card);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+}
+
+.cb-now-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 8px;
+}
+.cb-task-title {
+  flex: 1; min-width: 0;
+  font-size: 13px;          /* Typography.headline */
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.cb-task-timer {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink2);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+/* Stop — капсула (surface + hairlineStrong), красный квадратик + «Stop». */
+.cb-stop {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 12px;          /* Typography.label */
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.cb-stop:hover { background: rgba(255, 255, 255, 0.06); }
+.stop-square {
+  width: 7px; height: 7px;
+  border-radius: 1.5px;
+  background: var(--cutaway);
+  flex-shrink: 0;
+}
+
+/* ── таймлайн шагов (StepGlyph + вертикальная линия) ────────────────── */
+.cb-steps {
+  list-style: none;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+/* Вертикальная нить через центры глифов (leading 7.5px = центр 16px). */
+.cb-steps::before {
+  content: "";
+  position: absolute;
+  left: 7.5px;
+  top: 8px;
+  bottom: 8px;
+  width: 1px;
+  background: var(--hairline-strong);
+}
+
+.cb-steps li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 24px;
+  position: relative;
+}
+
+/* Глиф статуса 16×16 (StepGlyph). Фон-круг == card, поэтому невидим;
+   видна только обводка/точка/метка. */
+.step-glyph {
+  width: 16px; height: 16px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  position: relative;
+  z-index: 1;
+  /* Круг под глифом перекрывает вертикальную нить. */
+  box-shadow: 0 0 0 2px var(--surface-sunken);
+}
+.step-glyph.done   { background: var(--canopy-soft); color: var(--canopy); }
+.step-glyph.failed { background: rgba(255, 85, 119, 0.14); color: var(--cutaway); }
+.step-glyph.active { background: var(--canopy-soft); }
+.step-glyph.active::after {
+  content: "";
+  width: 6px; height: 6px;
+  border-radius: 50%;
+  background: var(--canopy);
+  animation: glyph-pulse 1s ease-in-out infinite;
+}
+.step-glyph.waiting { border: 2px solid var(--hold); }
+.step-glyph.todo    { border: 1px solid var(--ink3); }
+.step-glyph svg { display: block; }
+
+@keyframes glyph-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+
+.step-line {
+  flex: 1; min-width: 0;
+  font-size: 13px;          /* Typography.body */
+  color: var(--ink);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.cb-steps li.todo .step-line { color: var(--ink3); }
+.cb-steps li.active .step-line,
+.cb-steps li.waiting .step-line { font-weight: 600; }
+.cb-steps li.failed .step-line { color: var(--ink); }
+
+/* Время справа: mono 11, ink3 (у failed — текст ошибки). */
+.step-dur {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink3);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  padding-left: 6px;
+}
+.step-dur.error { color: var(--cutaway); }
+
+/* ── разделитель + footer ───────────────────────────────────────────── */
+.cb-divider { height: 1px; background: var(--hairline); border: none; }
+
+.cb-footer {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 9px 14px;
+  font-size: 11px;
+  color: var(--ink3);
+}
+.cb-footer .version { font-variant-numeric: tabular-nums; }
+
+/* ── confirm pill (ConfirmPill: ring + summary + «in N s» + Cancel/Now) ─ */
+.confirm-pill {
+  position: fixed;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 6px;
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 999px;
+  box-shadow: 0 6px 9px rgba(0, 0, 0, 0.16), 0 1px 1px rgba(0, 0, 0, 0.1);
+  font-size: 12px;
+  z-index: 40;
+}
+.confirm-pill[hidden] { display: none; }
+
+/* Кольцо обратного отсчёта: трек ink@12% + дуга hold (round cap). */
+.confirm-ring {
+  position: relative;
+  width: 22px; height: 22px;
+  flex-shrink: 0;
+}
+.confirm-ring svg { width: 22px; height: 22px; display: block; }
+.ring-track { fill: none; stroke: rgba(243, 244, 247, 0.12); stroke-width: 2.2; }
+.ring-progress {
+  fill: none;
+  stroke: var(--hold);
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  transform: rotate(-90deg);
+  transform-origin: 50% 50%;
+  transition: stroke-dashoffset 0.95s linear;
+}
+.confirm-secs {
+  position: absolute; inset: 0;
+  display: flex; align-items: center; justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.confirm-summary {
+  font-size: 12px;          /* Typography.label */
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 150px;
+}
+.confirm-in {
+  font-size: 12px;          /* Typography.callout */
+  color: var(--ink2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.confirm-divider {
+  width: 1px; height: 18px;
+  background: var(--hairline-strong);
+  flex-shrink: 0;
+}
+
+/* PillTextButton: Cancel — залитый (ink@7%), Now — прозрачный (canopy). */
+.confirm-cancel, .confirm-now {
+  border: none;
+  border-radius: 999px;
+  padding: 0 9px;
+  height: 22px;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  background: transparent;
+}
+.confirm-cancel { background: rgba(243, 244, 247, 0.07); color: var(--ink); }
+.confirm-cancel:hover { background: rgba(243, 244, 247, 0.14); }
+.confirm-now { color: var(--canopy); }
+.confirm-now:hover { background: var(--canopy-soft); }
+
+/* ── drive consent modal ────────────────────────────────────────────── */
 .consent-overlay {
   position: fixed; inset: 0; z-index: 50;
   background: rgba(0, 0, 0, 0.55);
@@ -97,165 +575,24 @@ body {
 }
 .consent-overlay[hidden] { display: none; }
 .consent-card {
-  background: var(--bg-card);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: var(--radius);
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-popover);
   box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55);
   padding: 16px; max-width: 320px;
   display: flex; flex-direction: column; gap: 10px;
 }
-.consent-title { font-size: 15px; font-weight: 600; color: var(--fg); }
-.consent-body { font-size: 13px; color: var(--fg-muted); line-height: 1.45; }
-.consent-body strong { color: var(--warn); font-weight: 600; }
+.consent-title { font-size: 15px; font-weight: 600; color: var(--ink); }
+.consent-body { font-size: 13px; color: var(--ink2); line-height: 1.45; }
+.consent-body strong { color: var(--hold); font-weight: 600; }
 .consent-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; }
 .consent-cancel, .consent-allow {
   border: none; border-radius: 999px; padding: 7px 16px;
   font-size: 13px; cursor: pointer;
 }
-.consent-cancel { background: rgba(255, 255, 255, 0.1); color: var(--fg); }
-.consent-allow  { background: var(--accent); color: #fff; font-weight: 600; }
+.consent-cancel { background: rgba(255, 255, 255, 0.08); color: var(--ink); }
+.consent-allow  { background: var(--canopy); color: #fff; font-weight: 600; }
 
-/* ── ask row ────────────────────────────────────────────── */
-.cb-ask {
-  display: flex; align-items: center; gap: 8px;
-  background: var(--bg-card);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 10px;
-  padding: 8px 10px;
-}
-
-.cb-input {
-  flex: 1; min-width: 0;
-  background: none; border: none; outline: none;
-  color: var(--fg); font-size: 14px;
-}
-.cb-input::placeholder { color: var(--fg-muted); }
-
-.cb-hotkey-chip {
-  font-size: 11px; color: var(--fg-muted);
-  border: 1px solid rgba(255, 255, 255, 0.15);
-  border-radius: 6px; padding: 2px 6px; white-space: nowrap;
-}
-
-.cb-mic {
-  position: relative;
-  width: 34px; height: 34px; border-radius: 50%;
-  border: none; cursor: pointer;
-  background: var(--accent); color: #fff; font-size: 15px;
-  touch-action: none; /* удержание, а не прокрутка/зум */
-}
-.cb-mic.recording {
-  background: var(--danger);
-  /* Кольцо растёт с уровнем громкости (--mic-level из agent:ptt, 0..1). */
-  box-shadow: 0 0 0 calc(3px + var(--mic-level, 0) * 9px)
-              rgba(239, 68, 68, calc(0.25 + var(--mic-level, 0) * 0.30));
-}
-/* Пульсирующая волна вокруг кнопки, пока идёт запись. */
-.mic-wave {
-  position: absolute; inset: -4px;
-  border-radius: 50%;
-  border: 2px solid rgba(239, 68, 68, 0.55);
-  opacity: 0; pointer-events: none;
-}
-.cb-mic.recording .mic-wave {
-  animation: mic-pulse 1.1s ease-out infinite;
-}
-@keyframes mic-pulse {
-  0%   { transform: scale(0.85); opacity: 0.9; }
-  100% { transform: scale(1.45); opacity: 0; }
-}
-
-/* ── modes ──────────────────────────────────────────────── */
-.cb-modes {
-  display: flex; gap: 4px;
-  background: var(--bg-card);
-  border-radius: 8px; padding: 3px;
-}
-
-.mode-btn {
-  flex: 1; border: none; border-radius: 6px;
-  background: none; color: var(--fg-muted);
-  font-size: 12px; padding: 6px 4px; cursor: pointer;
-}
-.mode-btn[aria-checked="true"] {
-  background: var(--accent); color: #fff; font-weight: 600;
-}
-.mode-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-
-.cb-mode-note { font-size: 11px; color: var(--fg-muted); }
-
-/* ── target binding (sprint 2.1) ────────────────────────── */
-.cb-target-input {
-  width: 100%;
-  background: var(--bg-card);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 8px;
-  color: var(--fg);
-  font-size: 12px;
-  padding: 6px 10px;
-  outline: none;
-}
-.cb-target-input::placeholder { color: var(--fg-muted); }
-
-/* ── task card ──────────────────────────────────────────── */
-.cb-task {
-  background: var(--bg-card);
-  border-radius: 10px; padding: 10px;
-  display: flex; flex-direction: column; gap: 8px;
-}
-
-.cb-task-head { display: flex; align-items: center; gap: 8px; }
-.cb-task-now {
-  font-size: 10px; font-weight: 700; letter-spacing: 0.08em;
-  color: var(--accent); text-transform: uppercase;
-}
-.cb-task-title { flex: 1; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cb-task-timer { font-size: 12px; color: var(--fg-muted); font-variant-numeric: tabular-nums; }
-
-.cb-stop {
-  width: 26px; height: 26px; border: none; border-radius: 6px;
-  background: var(--danger); color: #fff; cursor: pointer; font-size: 10px;
-}
-
-.cb-steps { list-style: none; display: flex; flex-direction: column; gap: 4px; }
-.cb-steps li {
-  display: flex; align-items: center; gap: 8px;
-  font-size: 12px; color: var(--fg-muted);
-}
-.cb-steps li.done   { color: var(--fg); }
-.cb-steps li.active { color: var(--accent); }
-.cb-steps li.failed { color: var(--danger); }
-.step-mark { width: 14px; text-align: center; flex-shrink: 0; }
-.step-line { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.step-dur { margin-left: auto; font-variant-numeric: tabular-nums; flex-shrink: 0; }
-
-/* ── footer ─────────────────────────────────────────────── */
-.cb-footer {
-  display: flex; justify-content: space-between;
-  font-size: 10px; color: var(--fg-muted);
-}
-
-/* ── confirm pill ───────────────────────────────────────── */
-.confirm-pill {
-  position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
-  display: flex; align-items: center; gap: 10px;
-  background: var(--bg-card);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 999px; padding: 8px 12px;
-  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.5);
-  font-size: 13px;
-}
-/* The `hidden` attribute must win over `display: flex` (the UA rule is
-   weaker than a class selector), or the pill shows on every launch. */
-.confirm-pill[hidden] { display: none; }
-.confirm-countdown { color: var(--accent); font-weight: 700; font-variant-numeric: tabular-nums; }
-.confirm-cancel, .confirm-now {
-  border: none; border-radius: 999px; padding: 5px 12px;
-  font-size: 12px; cursor: pointer;
-}
-.confirm-cancel { background: rgba(255, 255, 255, 0.1); color: var(--fg); }
-.confirm-now    { background: var(--accent); color: #fff; font-weight: 600; }
-
-/* ── overlay ────────────────────────────────────────────── */
+/* ── overlay (transparent canvas поверх экрана) ─────────────────────── */
 .overlay-body { background: transparent; }
 #overlay-canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; }

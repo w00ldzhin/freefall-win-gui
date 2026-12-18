@@ -17,13 +17,16 @@ const IS_OVERLAY = document.body?.dataset?.window === "overlay";
 const $ = (id) => document.getElementById(id);
 
 // ── состояния из computer.label.updated (protocol: LabelUpdated) ──
+// Цвет точки = BuddyState.dot / header statusText (Theme.swift):
+// idle→landed, listening/thinking/working→canopy, waiting/paused→hold,
+// error→cutaway, done→landed.
 const STATE_CLASS = {
   Idle: "",
   Listening: "listening",
   Thinking: "thinking",
   Working: "working",
   Paused: "paused",
-  "Waiting for you": "thinking",
+  "Waiting for you": "waiting",
   Error: "error",
   Done: "done",
 };
@@ -91,6 +94,35 @@ function renderBrainStatus(status) {
 }
 
 // ── отправка задачи (input.text.append) ───────────────────
+// Таймер «Now» (macOS TimelineView 0.25s):elapsed = M:SS от старта задачи.
+let taskStartTs = null;
+let taskTimerInterval = null;
+
+function formatElapsed(totalSec) {
+  const s = Math.max(0, Math.floor(totalSec));
+  return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+}
+
+function startTaskTimer() {
+  stopTaskTimer();
+  taskStartTs = Date.now();
+  const el = $("task-timer");
+  if (el) el.textContent = "0:00";
+  taskTimerInterval = setInterval(() => {
+    const t = $("task-timer");
+    if (t && taskStartTs !== null) {
+      t.textContent = formatElapsed((Date.now() - taskStartTs) / 1000);
+    }
+  }, 250);
+}
+
+function stopTaskTimer() {
+  if (taskTimerInterval) {
+    clearInterval(taskTimerInterval);
+    taskTimerInterval = null;
+  }
+}
+
 async function sendTask() {
   const input = $("ask-input");
   const text = input?.value?.trim();
@@ -102,6 +134,7 @@ async function sendTask() {
     input.value = "";
     $("task-card").hidden = false;
     $("task-title").textContent = text;
+    startTaskTimer();
     setLabel("Thinking");
   } catch (err) {
     setLabel("Error");
@@ -142,8 +175,15 @@ function bindAgentEvents() {
     if (!task) return;
     $("task-card").hidden = false;
     $("task-title").textContent = task.title || "—";
-    if (task.state === "done") setLabel("Done");
-    if (task.state === "stopped") setLabel("Paused");
+    if (task.state === "active") startTaskTimer();
+    if (task.state === "done") {
+      stopTaskTimer();
+      setLabel("Done");
+    }
+    if (task.state === "stopped") {
+      stopTaskTimer();
+      setLabel("Paused");
+    }
   });
 
   // Запланированные шаги (computer.commands → executor).
@@ -210,21 +250,41 @@ function bindAgentEvents() {
   });
 }
 
-// ── таймлайн шагов ────────────────────────────────────────
+// ── таймлайн шагов (StepGlyph, Components.swift) ──────────
+// done — галочка на canopy-soft; failed — крестик на cutaway@14%;
+// active — пульсирующая точка; waiting — кольцо hold; todo — тонкое
+// кольцо ink3. Время справа — дельта соседних `at` (часы клиента);
+// clock.report (шесть часов) роутером пока не эмитится, это лучшая оценка.
+const GLYPH_CHECK =
+  '<svg width="9" height="9" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 6.2 L4.8 8.5 L9.5 3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const GLYPH_X =
+  '<svg width="8" height="8" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 3 L9 9 M9 3 L3 9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+
+function makeGlyph(status) {
+  const g = document.createElement("span");
+  g.className = "step-glyph " + status;
+  // Статичные SVG-метки (не данные модели): innerHTML безопасен.
+  if (status === "done") g.innerHTML = GLYPH_CHECK;
+  else if (status === "failed") g.innerHTML = GLYPH_X;
+  return g;
+}
+
+let lastStepAt = null;
+
 function renderPlanned(cmds) {
   const list = $("step-timeline");
   if (!list) return;
   list.innerHTML = "";
+  lastStepAt = null;
   for (const c of cmds) {
     const li = document.createElement("li");
+    li.className = "todo";
     li.dataset.cmdId = c.cmd_id;
-    const mark = document.createElement("span");
-    mark.className = "step-mark";
-    mark.textContent = "•";
+    li.append(makeGlyph("todo"));
     const line = document.createElement("span");
     line.className = "step-line";
     line.textContent = c.line; // textContent: текст модели не HTML
-    li.append(mark, line);
+    li.appendChild(line);
     list.appendChild(li);
   }
 }
@@ -236,30 +296,41 @@ function renderResults(results) {
     // Сравнение через dataset, не через селектор: cmd_id приходит из brain.
     const li = Array.from(list.children).find((el) => el.dataset?.cmdId === r.cmd_id);
     if (!li) continue;
-    li.classList.add(r.ok ? "done" : "failed");
-    const mark = li.querySelector(".step-mark");
-    if (mark) mark.textContent = r.ok ? "✓" : "✕";
+    const status = r.ok ? "done" : "failed";
+    li.className = status;
+    const old = li.querySelector(".step-glyph");
+    if (old) old.replaceWith(makeGlyph(status));
     if (!r.ok && r.error) {
       const dur = document.createElement("span");
-      dur.className = "step-dur";
+      dur.className = "step-dur error";
       dur.textContent = r.error;
       li.appendChild(dur);
+    } else if (typeof r.at === "number" && lastStepAt !== null) {
+      const d = Math.max(0, r.at - lastStepAt);
+      // dry-run исполняет шаги мгновенно (дельта ~0) — не засоряем
+      // колонку нулями; реальное время показываем, когда оно есть.
+      if (d >= 0.05) {
+        const dur = document.createElement("span");
+        dur.className = "step-dur";
+        dur.textContent = d.toFixed(1) + " s";
+        li.appendChild(dur);
+      }
     }
+    if (typeof r.at === "number") lastStepAt = r.at;
   }
 }
 
 function addStep(kind, text) {
   const list = $("step-timeline");
   if (!list) return;
+  const status = kind === "error" ? "failed" : "done";
   const li = document.createElement("li");
-  li.className = kind === "error" ? "failed" : "done";
-  const mark = document.createElement("span");
-  mark.className = "step-mark";
-  mark.textContent = kind === "error" ? "✕" : "💬";
+  li.className = status;
+  li.append(makeGlyph(status));
   const line = document.createElement("span");
   line.className = "step-line";
   line.textContent = text;
-  li.append(mark, line);
+  li.appendChild(line);
   list.appendChild(li);
 }
 
@@ -335,7 +406,12 @@ function cancelConsent() {
 }
 
 // ── confirm pill (confirm.request → confirm.reply) ────────
+// ConfirmPill (BuddyViews.swift): кольцо отсчёта (дуга hold по трек
+// ink@12%) + секунды внутри + сводка + «in N s» + Cancel (залитый) / Now.
+// Таймаут = отказ (правило протокола).
 let confirmTimer = null;
+const RING_RADIUS = 9;
+const RING_CIRC = 2 * Math.PI * RING_RADIUS;
 
 function showConfirm(req) {
   const pill = $("confirm-pill");
@@ -343,17 +419,30 @@ function showConfirm(req) {
   pill.hidden = false;
   pill.dataset.confirmId = req.confirm_id;
   $("confirm-summary").textContent = req.summary || "Подтвердите действие";
-  let left = Math.ceil(req.countdown_s ?? 30);
+  const total = Math.max(1, req.countdown_s ?? 30);
+  let left = Math.ceil(total);
   const cd = $("confirm-countdown");
-  cd.textContent = left + "s";
+  const inEl = $("confirm-in");
+  const ring = $("confirm-ring-progress");
+  if (ring) {
+    ring.style.strokeDasharray = String(RING_CIRC);
+    ring.style.strokeDashoffset = "0";
+  }
+  const paint = () => {
+    const shown = Math.max(left, 0);
+    if (cd) cd.textContent = String(shown);
+    if (inEl) inEl.textContent = "in " + shown + " s";
+    if (ring) ring.style.strokeDashoffset = String(RING_CIRC * (1 - left / total));
+  };
+  paint();
   clearInterval(confirmTimer);
   confirmTimer = setInterval(() => {
     left -= 1;
-    cd.textContent = Math.max(left, 0) + "s";
+    paint();
     if (left <= 0) {
       clearInterval(confirmTimer);
-      // Таймаут = отказ (правило протокола): brain сам посчитает отказ по таймауту,
-      // но клиент также отвечает явно.
+      // Таймаут = отказ: brain сам посчитает отказ по таймауту, но клиент
+      // отвечает явно.
       replyConfirm(req.confirm_id, false);
       hideConfirm();
     }
@@ -489,12 +578,15 @@ function bindOverlay() {
   });
 
   const MARKER_MS = 1500;
+  // Canopy (Theme.Palette.canopy = #FF7246) — цвет маркеров, как ripple
+  // в macOS OverlayRootView (Circle().stroke(canopy, lineWidth: 2)).
+  const CANOPY = "255, 114, 70";
   function frame(now) {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     if (safety) {
       const x = safety.x - origin.x;
       const y = safety.y - origin.y;
-      ctx.strokeStyle = "rgba(249, 115, 22, 0.9)";
+      ctx.strokeStyle = `rgba(${CANOPY}, 0.9)`;
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.arc(x, y, 14, 0, Math.PI * 2);
@@ -514,17 +606,17 @@ function bindOverlay() {
       const alpha = 1 - t01;
       const x = m.x - origin.x;
       const y = m.y - origin.y;
-      ctx.strokeStyle = `rgba(249, 115, 22, ${alpha.toFixed(3)})`;
-      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = `rgba(${CANOPY}, ${alpha.toFixed(3)})`;
+      ctx.lineWidth = 2;
       if (m.w > 0 && m.h > 0) {
         const grow = 6 * t01;
         ctx.strokeRect(x - grow, y - grow, m.w + grow * 2, m.h + grow * 2);
       } else {
-        const r = 6 + 18 * t01;
+        const r = 5 + 16 * t01;
         ctx.beginPath();
         ctx.arc(x, y, r, 0, Math.PI * 2);
         ctx.stroke();
-        ctx.fillStyle = `rgba(249, 115, 22, ${(alpha * 0.35).toFixed(3)})`;
+        ctx.fillStyle = `rgba(${CANOPY}, ${(alpha * 0.25).toFixed(3)})`;
         ctx.fill();
       }
     }

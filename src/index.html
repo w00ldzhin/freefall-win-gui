@@ -9,28 +9,51 @@
 <body class="theme-dark">
   <!--
     Command Box: главное окно freefall-win-gui.
-    Макет повторяет PopoverView.swift из upstream (ширина 360):
-    header (статус + gear), ask-поле с чипом шортката, mic-кнопка (PTT),
-    segmented control режимов, карточка задачи с таймлайном шагов.
-    TODO(sprint-1): привязать brain_status/send_task через app.js,
-    PTT через global-shortcut + WASAPI, confirm-pill из confirm.request.
+    Макет 1:1 с PopoverView.swift (ширина 360): header (DropMark + «Freefall»,
+    статус + gear + ×), ask-капсула (микрофон слева, поле, бейдж хоткея справа),
+    segmented control режимов + подпись, карточка «Now» с таймлайном шагов.
+    Дизайн-токены — Theme.swift (Palette/Typography/Radius/Space).
   -->
   <main id="command-box" class="command-box">
     <header class="cb-header">
       <div class="cb-brand">
-        <span class="cb-logo" aria-hidden="true"></span>
+        <!-- DropMark (DropShape): капля с градиентом canopyHi→canopy→canopyDeep
+             и белой обводкой; кончик в верхнем левом углу (3,3). -->
+        <svg class="cb-logo" viewBox="0 0 28 28" width="16" height="16" aria-hidden="true">
+          <defs>
+            <linearGradient id="dropGrad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" style="stop-color:var(--canopy-hi)" />
+              <stop offset="0.5" style="stop-color:var(--canopy)" />
+              <stop offset="1" style="stop-color:var(--canopy-deep)" />
+            </linearGradient>
+          </defs>
+          <path d="M3 3 L18.43 7.34 A9 9 0 1 1 7.34 18.43 Z"
+                fill="url(#dropGrad)" stroke="rgba(255,255,255,0.9)" stroke-width="1" />
+        </svg>
+        <span class="cb-title">Freefall</span>
+      </div>
+      <div class="cb-header-right">
         <span class="cb-status" id="cb-status">
           <span class="status-dot" id="status-dot"></span>
           <span id="status-label">Idle</span>
         </span>
-      </div>
-      <div class="cb-header-actions">
         <button class="cb-gear" id="btn-settings" title="Настройки (Settings)" aria-label="Settings">⚙</button>
         <button class="cb-min" id="btn-minimize" title="Свернуть в трей" aria-label="Minimize">×</button>
       </div>
     </header>
 
+    <!-- Ask-капсула: микрофон (PTT) слева, поле по центру, бейдж хоткея справа.
+         PTT: удержание = запись (ptt_start), отпускание = отправка (ptt_stop).
+         Тот же цикл — глобальный шорткат talk; индикатор — agent:ptt. -->
     <section class="cb-ask">
+      <button
+        class="cb-mic"
+        id="btn-mic"
+        type="button"
+        title="Push-to-Talk: удерживайте для записи, отпустите — отправить"
+        aria-label="Push to talk"
+        aria-pressed="false"
+      ><svg class="mic-icon" viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5-3c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z"/></svg><span class="mic-wave" aria-hidden="true"></span></button>
       <input
         id="ask-input"
         class="cb-input"
@@ -39,26 +62,19 @@
         autocomplete="off"
         spellcheck="false"
       />
-      <span class="cb-hotkey-chip" id="hotkey-chip" title="Глобальный шорткат Command Box">Ctrl+Space</span>
-      <!-- PTT: удержание = запись (ptt_start), отпускание = отправка (ptt_stop).
-           Тот же цикл — глобальный шорткат talk (config.toml, по умолчанию Ctrl+Space).
-           Индикатор: пульсирующая волна + кольцо по уровню громкости (agent:ptt). -->
-      <button
-        class="cb-mic"
-        id="btn-mic"
-        type="button"
-        title="Push-to-Talk: удерживайте для записи, отпустите — отправить"
-        aria-label="Push to talk"
-        aria-pressed="false"
-      ><span class="mic-icon" aria-hidden="true">🎙</span><span class="mic-wave" aria-hidden="true"></span></button>
+      <span class="cb-hotkey-chip" id="hotkey-chip" title="Глобальный шорткат Command Box">^Space</span>
     </section>
 
-    <section class="cb-modes" role="radiogroup" aria-label="Режим исполнения">
-      <button class="mode-btn" data-mode="dry-run" role="radio" aria-checked="true">Dry-run</button>
-      <button class="mode-btn" data-mode="background" role="radio" aria-checked="false">Background</button>
-      <button class="mode-btn" data-mode="drive" role="radio" aria-checked="false">Drive</button>
+    <!-- Segmented control режимов (ModeSegments): активная вкладка —
+         приподнятая surface-плашка с белым текстом (без оранжевой заливки). -->
+    <section class="cb-modes-wrap">
+      <div class="cb-modes" role="radiogroup" aria-label="Режим исполнения">
+        <button class="mode-btn" data-mode="dry-run" role="radio" aria-checked="true">Dry-run</button>
+        <button class="mode-btn" data-mode="background" role="radio" aria-checked="false">Background</button>
+        <button class="mode-btn" data-mode="drive" role="radio" aria-checked="false">Drive</button>
+      </div>
+      <p class="cb-mode-note" id="mode-note">Показывает, что делалось бы. Ничего не нажимается.</p>
     </section>
-    <p class="cb-mode-note" id="mode-note">Показывает, что делалось бы. Ничего не нажимается.</p>
 
     <!-- Цель привязки (sprint 2.1): список открытых окон из list_target_apps.
          Пусто = без target (frontmost-приложение для ax.query). -->
@@ -75,26 +91,47 @@
       <datalist id="target-apps"></datalist>
     </section>
 
-    <section class="cb-task" id="task-card" hidden>
-      <div class="cb-task-head">
-        <span class="cb-task-now">Now</span>
-        <span class="cb-task-title" id="task-title">—</span>
-        <span class="cb-task-timer" id="task-timer">0:00</span>
-        <button class="cb-stop" id="btn-stop" title="Остановить (Esc×2)">■</button>
+    <!-- Секция «Now»: тонкий разделитель + подпись + карточка (заголовок,
+         таймер, Stop, таймлайн). Разделитель внутри секции — скрывается
+         вместе с ней (#task-card hidden). -->
+    <section class="cb-now" id="task-card" hidden>
+      <hr class="cb-now-divider" />
+      <div class="cb-now-body">
+        <div class="cb-section-label">Now</div>
+        <div class="cb-now-card">
+          <div class="cb-now-head">
+            <span class="cb-task-title" id="task-title">—</span>
+            <span class="cb-task-timer" id="task-timer">0:00</span>
+            <button class="cb-stop" id="btn-stop" title="Остановить (Esc×2)" aria-label="Stop task">
+              <span class="stop-square" aria-hidden="true"></span>Stop
+            </button>
+          </div>
+          <ol class="cb-steps" id="step-timeline"></ol>
+        </div>
       </div>
-      <ol class="cb-steps" id="step-timeline"></ol>
     </section>
 
+    <hr class="cb-divider" />
     <footer class="cb-footer">
       <span id="brain-state" class="brain-state">brain: …</span>
       <span id="version" class="version"></span>
     </footer>
   </main>
 
-  <!-- Confirm pill: показывается по confirm.request, countdown + Cancel/Now -->
+  <!-- Confirm pill (ConfirmPill): кольцо отсчёта + сводка + «in N s» +
+       Cancel (залитый) / Now (canopy). Скрыт по умолчанию, показ по
+       confirm.request; таймаут = отказ. -->
   <div id="confirm-pill" class="confirm-pill" hidden>
+    <span class="confirm-ring">
+      <svg viewBox="0 0 22 22" aria-hidden="true">
+        <circle class="ring-track" cx="11" cy="11" r="9" />
+        <circle class="ring-progress" id="confirm-ring-progress" cx="11" cy="11" r="9" />
+      </svg>
+      <span class="confirm-secs" id="confirm-countdown">0</span>
+    </span>
     <span class="confirm-summary" id="confirm-summary"></span>
-    <span class="confirm-countdown" id="confirm-countdown"></span>
+    <span class="confirm-in" id="confirm-in"></span>
+    <span class="confirm-divider" aria-hidden="true"></span>
     <button class="confirm-cancel" id="confirm-cancel">Cancel</button>
     <button class="confirm-now" id="confirm-now">Now</button>
   </div>
