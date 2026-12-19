@@ -44,6 +44,15 @@
           <label for="set-model">Модель</label>
           <input id="set-model" type="text" placeholder="например gpt-5.2" autocomplete="off" spellcheck="false" />
         </div>
+        <!-- Режим размышлений: выключен по умолчанию (FREEFALL_DISABLE_THINKING=1
+             в окружении brain) — агент сразу действует, без долгих рассуждений
+             у Qwen3.5-подобных моделей. -->
+        <div class="field-row">
+          <label class="check-label" for="set-disable-thinking">
+            <input id="set-disable-thinking" type="checkbox" />
+            Отключить режим размышлений (Thinking: Off — быстрее для Qwen3.5)
+          </label>
+        </div>
 
         <!-- Base URL: только для custom (OpenAI-compatible сервер). -->
         <div id="base-url-block" hidden>
@@ -129,6 +138,10 @@
           <label for="set-timeout">Запуск brain, секунд</label>
           <input id="set-timeout" type="number" min="5" max="600" step="5" />
         </div>
+        <div class="field-row">
+          <label for="set-request-timeout">Таймаут запроса LLM, сек (0 = без лимита)</label>
+          <input id="set-request-timeout" type="number" min="0" max="86400" step="10" />
+        </div>
 
         <h2>Безопасность</h2>
         <div class="field-row">
@@ -171,6 +184,12 @@
             <div class="field-row">
               <label for="ob-model">Модель</label>
               <input id="ob-model" type="text" placeholder="например gpt-5.2" autocomplete="off" spellcheck="false" />
+            </div>
+            <div class="field-row">
+              <label class="check-label" for="ob-disable-thinking">
+                <input id="ob-disable-thinking" type="checkbox" />
+                Отключить режим размышлений (Thinking: Off — быстрее для Qwen3.5)
+              </label>
             </div>
             <div class="field-row" id="ob-base-url-block" hidden>
               <label for="ob-base-url">Base URL</label>

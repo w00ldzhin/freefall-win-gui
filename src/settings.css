@@ -267,3 +267,21 @@
 .doctor-detail { font-size: 12px; color: var(--fg-muted); margin-top: 2px; overflow-wrap: anywhere; }
 .doctor-fix { font-size: 12px; color: var(--warn); margin-top: 4px; overflow-wrap: anywhere; }
 .doctor-item.ok .doctor-fix { display: none; }
+
+/* ── чекбокс с длинной подписью (отключение размышлений) ─────────────── */
+/* Подпись занимает всю строку, а не 180px-колонку label; перебивает и
+   .field-row > label и .wizard-step .field-row > label (равная
+   специфичность, но правило ниже в файле). */
+.field-row > label.check-label {
+  width: auto;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fg);
+  cursor: pointer;
+}
+.field-row > label.check-label input[type="checkbox"] {
+  flex-shrink: 0;
+  accent-color: var(--accent);
+}

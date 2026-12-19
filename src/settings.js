@@ -114,12 +114,14 @@ async function loadSettings() {
   const provider = config.provider?.name || "fake";
   $("set-provider").value = provider;
   $("set-model").value = config.provider?.model || "";
+  $("set-disable-thinking").checked = config.provider?.disable_thinking ?? true;
   $("set-base-url").value = config.provider?.base_url || "";
   $("set-python").value = config.brain?.python || "";
   $("set-auto-start").checked = Boolean(config.brain?.auto_start);
   $("set-cmd-shortcut").value = config.shortcuts?.command_box || "";
   $("set-talk-shortcut").value = config.shortcuts?.talk || "";
   $("set-timeout").value = config.timeouts?.brain_start_secs ?? 60;
+  $("set-request-timeout").value = config.timeouts?.request_timeout_s ?? 300;
   const consent = $("consent-state");
   if (consent) {
     consent.textContent = config.drive_consent
@@ -199,6 +201,7 @@ async function saveSettings() {
       name: $("set-provider").value,
       model: $("set-model").value.trim(),
       base_url: $("set-base-url")?.value.trim() || "",
+      disable_thinking: $("set-disable-thinking").checked,
     },
     brain: {
       python: $("set-python").value.trim() || null,
@@ -210,6 +213,8 @@ async function saveSettings() {
     },
     timeouts: {
       brain_start_secs: Number($("set-timeout").value) || 60,
+      // 0 = без жёсткого таймаута (провайдеры выставляют timeout=None).
+      request_timeout_s: Number($("set-request-timeout").value) || 0,
     },
   };
   try {
@@ -383,6 +388,7 @@ function startWizard() {
   if (config) {
     $("ob-provider").value = config.provider?.name || "fake";
     $("ob-model").value = config.provider?.model || "";
+    $("ob-disable-thinking").checked = config.provider?.disable_thinking ?? true;
     $("ob-base-url").value = config.provider?.base_url || "";
     const chip = $("ob-shortcut-chip");
     if (chip) chip.textContent = config.shortcuts?.command_box || "Ctrl+Shift+Space";
@@ -418,7 +424,14 @@ async function wizardNext1() {
       await tauri.core.invoke("set_api_key", { provider, key });
     }
     await tauri.core.invoke("save_config", {
-      patch: { provider: { name: provider, model, base_url } },
+      patch: {
+        provider: {
+          name: provider,
+          model,
+          base_url,
+          disable_thinking: $("ob-disable-thinking").checked,
+        },
+      },
     });
     config = await tauri.core.invoke("get_config");
     firstRun = false;

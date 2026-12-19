@@ -106,11 +106,26 @@ pub struct TimeoutsConfig {
     /// How long our brain may take to listen, in seconds (brain.rs
     /// START_WAIT is the 60 s default; the Windows CLI waits the same).
     pub brain_start_secs: u64,
+    /// One LLM request's hard limit, in seconds (FREEFALL_REQUEST_TIMEOUT in
+    /// the child brain; the upstream providers' httpx read timeout). 0 = no
+    /// hard limit. Local models on slow hardware read big screenshots for
+    /// minutes; 300 covers them without hanging forever.
+    #[serde(default = "default_request_timeout_secs")]
+    pub request_timeout_s: u64,
+}
+
+/// 300 s: a local model on slow hardware reads big screenshots for minutes;
+/// 0 (no hard limit) stays a deliberate user choice.
+fn default_request_timeout_secs() -> u64 {
+    300
 }
 
 impl Default for TimeoutsConfig {
     fn default() -> Self {
-        Self { brain_start_secs: 60 }
+        Self {
+            brain_start_secs: 60,
+            request_timeout_s: 300,
+        }
     }
 }
 
@@ -160,6 +175,19 @@ pub struct ProviderConfig {
     /// The brain's openai vendor is pointed at it through the child's
     /// OPENAI_BASE_URL / FREEFALL_OPENAI_BASE_URL (brain.rs).
     pub base_url: String,
+    /// Thinking/reasoning off (the Settings window's checkbox): the agent
+    /// acts right away instead of long deliberation — Qwen3.5-class models
+    /// burn minutes reasoning before the first command line. The child brain
+    /// gets FREEFALL_DISABLE_THINKING=1 (brain.rs); the upstream providers
+    /// turn the knobs off (chat_template_kwargs.enable_thinking / reasoning).
+    /// On by default: a fresh install acts immediately.
+    #[serde(default = "default_disable_thinking")]
+    pub disable_thinking: bool,
+}
+
+/// Thinking off is on by default: a fresh install acts right away.
+fn default_disable_thinking() -> bool {
+    true
 }
 
 impl Default for ProviderConfig {
@@ -171,6 +199,7 @@ impl Default for ProviderConfig {
             model: "demo".to_string(),
             key_env: None,
             base_url: String::new(),
+            disable_thinking: true,
         }
     }
 }
@@ -460,7 +489,10 @@ mod tests {
         let path = temp_path("empty-key");
         let _ = std::fs::remove_file(&path);
         let store = KeyStore::load(path.clone());
-        assert!(store.set("openai", "  ").is_err(), "a blank key is not a key");
+        assert!(
+            store.set("openai", "  ").is_err(),
+            "a blank key is not a key"
+        );
         assert_eq!(store.get("openai"), None);
         let _ = std::fs::remove_file(&path);
     }
@@ -522,6 +554,46 @@ mod tests {
         store.set("custom", "sk-custom").unwrap();
         assert_eq!(store.get("custom").as_deref(), Some("sk-custom"));
         assert_eq!(store.state("custom"), "saved");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // ── thinking off + request timeout (the Settings window's knobs) ───────
+
+    #[test]
+    fn thinking_is_off_by_default_and_round_trips() {
+        // A fresh install acts right away: no long reasoning before the
+        // first command (Qwen3.5-class models burn minutes on it).
+        assert!(Config::default().provider.disable_thinking);
+        let path = temp_path("disable-thinking");
+        let _ = std::fs::remove_file(&path);
+        let mut config = Config::default();
+        config.provider.disable_thinking = false;
+        config.save(&path).unwrap();
+        let back = Config::load(&path).unwrap();
+        assert!(!back.provider.disable_thinking);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_config_without_the_knobs_gets_the_new_defaults() {
+        // An old config.toml (written before the toggle existed) still
+        // loads: thinking off, 300 s request timeout.
+        let text = "[provider]\nname = \"custom\"\nmodel = \"llama-3.2\"\n";
+        let config: Config = toml::from_str(text).unwrap();
+        assert!(config.provider.disable_thinking);
+        assert_eq!(config.timeouts.request_timeout_s, 300);
+    }
+
+    #[test]
+    fn the_request_timeout_defaults_to_300_and_round_trips_zero() {
+        assert_eq!(Config::default().timeouts.request_timeout_s, 300);
+        let path = temp_path("request-timeout");
+        let _ = std::fs::remove_file(&path);
+        let mut config = Config::default();
+        config.timeouts.request_timeout_s = 0; // 0 = no hard limit
+        config.save(&path).unwrap();
+        let back = Config::load(&path).unwrap();
+        assert_eq!(back.timeouts.request_timeout_s, 0);
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -150,14 +150,14 @@ impl BrainSupervisor {
     /// (FREEFALL_EXIT_WITH_APP=1), so a crash never leaves a brain with stale
     /// keys behind. Output goes to the rotating log file.
     fn spawn(
+        config: &Config,
         python: &Path,
         host: &str,
         port: u16,
-        provider_spec: &str,
-        serve_args: &[String],
         owner_token: &str,
         keys: &[(String, String)],
     ) -> Result<Child, String> {
+        let spec = provider_spec(config);
         let mut cmd = Command::new(python);
         // -I: isolated, so user site-packages, PYTHONPATH and PYTHONUSERBASE
         // cannot load code into the brain (as freefall-brain.cmd).
@@ -172,10 +172,10 @@ impl BrainSupervisor {
             "--port",
             &port.to_string(),
             "--provider",
-            provider_spec,
+            spec.as_str(),
         ]);
-        cmd.args(serve_args);
-        apply_child_env(&mut cmd, owner_token, keys);
+        cmd.args(&config.brain.serve_args);
+        apply_child_env(&mut cmd, config, owner_token, keys);
 
         let log = log_path();
         if let Some(parent) = log.parent() {
@@ -260,15 +260,7 @@ impl BrainSupervisor {
             let names: Vec<&str> = keys.iter().map(|(name, _)| name.as_str()).collect();
             log::info!("brain: provider {spec}, keys in env: [{}]", names.join(", "));
         }
-        let child = Self::spawn(
-            &python,
-            &host,
-            port,
-            &spec,
-            &config.brain.serve_args,
-            &token,
-            &keys,
-        )?;
+        let child = Self::spawn(config, &python, &host, port, &token, &keys)?;
 
         let start_wait = Duration::from_secs(config.timeouts.brain_start_secs.max(1));
         if !wait_listening(&host, port, start_wait).await {
@@ -335,6 +327,14 @@ impl BrainSupervisor {
 /// launcher chain may not carry NO_PROXY, so the brain always gets it.
 const NO_PROXY_VALUE: &str = "127.0.0.1,localhost,::1";
 
+/// The variable that turns the model's thinking/reasoning off (the upstream
+/// providers read it: chat_template_kwargs.enable_thinking / reasoning
+/// effort). Set only when config.provider.disable_thinking.
+pub const DISABLE_THINKING_ENV: &str = "FREEFALL_DISABLE_THINKING";
+/// One LLM request's hard limit, in seconds (the upstream providers' httpx
+/// read timeout); 0 = no hard limit.
+pub const REQUEST_TIMEOUT_ENV: &str = "FREEFALL_REQUEST_TIMEOUT";
+
 /// The child's environment: exit-with-app, the owner token, the provider
 /// keys, and the loopback proxy bypass. The keys go in as environment
 /// variables for the child only — never arguments, files, logs or the
@@ -343,21 +343,39 @@ const NO_PROXY_VALUE: &str = "127.0.0.1,localhost,::1";
 /// (server/__init__.py::take_owner_token). A brain given a token serves only
 /// the app holding it; this client proves the token in session.create and
 /// checks the brain's answer in session.created.
-fn child_env(owner_token: &str, keys: &[(String, String)]) -> Vec<(String, String)> {
+fn child_env(
+    config: &Config,
+    owner_token: &str,
+    keys: &[(String, String)],
+) -> Vec<(String, String)> {
     let mut env = vec![
         ("FREEFALL_EXIT_WITH_APP".to_string(), "1".to_string()),
         (TOKEN_ENV.to_string(), owner_token.to_string()),
         ("NO_PROXY".to_string(), NO_PROXY_VALUE.to_string()),
         ("no_proxy".to_string(), NO_PROXY_VALUE.to_string()),
     ];
+    // Thinking off rides only when the config asks for it; the request
+    // timeout rides always (0 = no hard limit — the providers' timeout=None).
+    if config.provider.disable_thinking {
+        env.push((DISABLE_THINKING_ENV.to_string(), "1".to_string()));
+    }
+    env.push((
+        REQUEST_TIMEOUT_ENV.to_string(),
+        config.timeouts.request_timeout_s.to_string(),
+    ));
     for (key, value) in keys {
         env.push((key.clone(), value.clone()));
     }
     env
 }
 
-fn apply_child_env(cmd: &mut Command, owner_token: &str, keys: &[(String, String)]) {
-    for (key, value) in child_env(owner_token, keys) {
+fn apply_child_env(
+    cmd: &mut Command,
+    config: &Config,
+    owner_token: &str,
+    keys: &[(String, String)],
+) {
+    for (key, value) in child_env(config, owner_token, keys) {
         cmd.env(key, value);
     }
 }
@@ -631,7 +649,7 @@ mod tests {
         // computer's localhost: a model call to llama.cpp/Ollama through it
         // hangs until the task times out. The brain always gets the bypass,
         // whatever the launcher chain left out.
-        let env = child_env("tok", &[("OPENAI_API_KEY".to_string(), "k".to_string())]);
+        let env = child_env(&Config::default(), "tok", &[("OPENAI_API_KEY".to_string(), "k".to_string())]);
         let get = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
         assert_eq!(
             get("NO_PROXY"),
@@ -722,6 +740,7 @@ mod tests {
         cmd.args(["/c", "set"]);
         apply_child_env(
             &mut cmd,
+            &Config::default(),
             "tok123",
             &[("OPENAI_API_KEY".to_string(), "sk-test-123".to_string())],
         );
@@ -883,12 +902,62 @@ mod tests {
         let env = custom_provider_env(&config, &store);
         let mut cmd = Command::new("cmd.exe");
         cmd.args(["/c", "set"]);
-        apply_child_env(&mut cmd, "tok", &env);
+        apply_child_env(&mut cmd, &config, "tok", &env);
         let out = cmd.output().expect("cmd.exe runs");
         let text = String::from_utf8_lossy(&out.stdout).to_string();
         assert!(text.contains("OPENAI_BASE_URL=http://127.0.0.1:8080/v1"), "{text}");
         assert!(text.contains("OPENAI_API_KEY=sk-no-key-required"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── thinking off + request timeout (the Settings window's knobs) ───────
+
+    #[test]
+    fn thinking_on_sends_the_disable_flag_and_the_request_timeout() {
+        let mut config = Config::default();
+        config.provider.disable_thinking = true;
+        config.timeouts.request_timeout_s = 300;
+        let env = child_env(&config, "tok", &[]);
+        let get = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        assert_eq!(get("FREEFALL_DISABLE_THINKING"), Some("1"));
+        assert_eq!(get("FREEFALL_REQUEST_TIMEOUT"), Some("300"));
+    }
+
+    #[test]
+    fn thinking_off_omits_the_flag_but_keeps_the_timeout() {
+        let mut config = Config::default();
+        config.provider.disable_thinking = false;
+        config.timeouts.request_timeout_s = 60;
+        let env = child_env(&config, "tok", &[]);
+        let get = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        assert_eq!(get("FREEFALL_DISABLE_THINKING"), None, "the flag rides only when on");
+        assert_eq!(get("FREEFALL_REQUEST_TIMEOUT"), Some("60"));
+    }
+
+    #[test]
+    fn a_zero_request_timeout_means_no_hard_limit() {
+        let mut config = Config::default();
+        config.timeouts.request_timeout_s = 0;
+        let env = child_env(&config, "tok", &[]);
+        // 0 rides through: the upstream providers read it as timeout=None.
+        let get = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        assert_eq!(get("FREEFALL_REQUEST_TIMEOUT"), Some("0"));
+    }
+
+    #[test]
+    fn the_knobs_reach_the_child_environment() {
+        // The exact path the brain spawn uses: apply_child_env into a real
+        // process, then read back what the child actually got.
+        let mut config = Config::default();
+        config.provider.disable_thinking = true;
+        config.timeouts.request_timeout_s = 0;
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/c", "set"]);
+        apply_child_env(&mut cmd, &config, "tok", &[]);
+        let out = cmd.output().expect("cmd.exe runs");
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(text.contains("FREEFALL_DISABLE_THINKING=1"), "{text}");
+        assert!(text.contains("FREEFALL_REQUEST_TIMEOUT=0"), "{text}");
     }
 
     // ── error plate: plain words for launch/connect failures ────────────────

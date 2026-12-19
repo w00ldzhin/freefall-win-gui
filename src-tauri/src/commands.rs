@@ -707,6 +707,7 @@ pub struct ProviderPatch {
     pub name: Option<String>,
     pub model: Option<String>,
     pub base_url: Option<String>,
+    pub disable_thinking: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -727,6 +728,7 @@ pub struct BrainPatch {
 #[derive(Debug, Deserialize)]
 pub struct TimeoutsPatch {
     pub brain_start_secs: Option<u64>,
+    pub request_timeout_s: Option<u64>,
 }
 
 /// Merge the patch into the current config: fields the patch does not name
@@ -742,6 +744,9 @@ pub fn apply_patch(base: &Config, patch: &ConfigPatch) -> Config {
         }
         if let Some(base_url) = &provider.base_url {
             config.provider.base_url = base_url.trim().to_string();
+        }
+        if let Some(disable_thinking) = provider.disable_thinking {
+            config.provider.disable_thinking = disable_thinking;
         }
     }
     if let Some(shortcuts) = &patch.shortcuts {
@@ -771,6 +776,9 @@ pub fn apply_patch(base: &Config, patch: &ConfigPatch) -> Config {
     if let Some(timeouts) = &patch.timeouts {
         if let Some(brain_start_secs) = timeouts.brain_start_secs {
             config.timeouts.brain_start_secs = brain_start_secs;
+        }
+        if let Some(request_timeout_s) = timeouts.request_timeout_s {
+            config.timeouts.request_timeout_s = request_timeout_s;
         }
     }
     if let Some(mode) = &patch.mode {
@@ -1916,5 +1924,24 @@ mod tests {
         .unwrap();
         assert_eq!(value["id"], "gpt-4o");
         assert_eq!(value["supportsVision"], true);
+    }
+
+    // ── thinking off + request timeout (the Settings window's knobs) ───────
+
+    #[test]
+    fn patch_sets_disable_thinking_and_request_timeout() {
+        // Explicit base values, independent of the defaults: the patch must
+        // flip both whether they default on or off.
+        let mut base = Config::default();
+        base.provider.disable_thinking = true;
+        base.timeouts.request_timeout_s = 300;
+        let patch: ConfigPatch = serde_json::from_value(serde_json::json!({
+            "provider": { "disable_thinking": false },
+            "timeouts": { "request_timeout_s": 0 },
+        }))
+        .unwrap();
+        let config = apply_patch(&base, &patch);
+        assert!(!config.provider.disable_thinking);
+        assert_eq!(config.timeouts.request_timeout_s, 0);
     }
 }
