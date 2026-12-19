@@ -85,6 +85,16 @@
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
+/* Окно = карточка: никаких полей вокруг .command-box, body прозрачный;
+   overflow: hidden обрезает тень карточки по краю окна — никакого
+   «ореола» за пределами скруглённых углов. */
+html, body {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
+}
+
 body {
   font-family: var(--font-ui);
   background: transparent;
@@ -93,19 +103,23 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* ── панель Command Box (PopoverView: width 360, radius 14, material) ── */
+/* ── панель Command Box (PopoverView: radius 14, material; ширина — окна,
+      fitWindowToContent подгоняет окно под карточку) ─────────────────── */
 .command-box {
-  width: 360px;
+  /* Ровно ширина окна: внешних отступов нет, рамка и радиус скругления —
+     прямо по краю окна (никакого «ореола» вокруг карточки). */
+  width: 100%;
   /* max-height убран: высота окна подстраивается под контент (app.js
      fitWindowToContent) — фиксированный потолок только резал бы длинный
      таймлайн шагов. */
-  margin: 8px;
+  margin: 0;
   display: flex;
   flex-direction: column;
   background: var(--bg);
   border: 1px solid var(--hairline);
   border-radius: var(--radius-popover);
-  /* FloatingSurface: shadow(black .16, r9, y6) + shadow(black .10, r1, y1) */
+  /* FloatingSurface: shadow(black .16, r9, y6) + shadow(black .10, r1, y1).
+     Обрезается overflow:hidden body по краю окна — объём даёт рамка. */
   box-shadow: 0 6px 9px rgba(0, 0, 0, 0.16), 0 1px 1px rgba(0, 0, 0, 0.1);
   overflow: hidden;
 }

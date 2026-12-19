@@ -38,12 +38,14 @@ function setLabel(label) {
   if (text) text.textContent = label;
 }
 
-// ── автоподстройка высоты окна (main) под контент ─────────────────────────
-// Окно создаётся с фиксированной высотой (tauri.conf.json); контент меняет
+// ── автоподстройка размера окна (main) под карточку ───────────────────────
+// Окно создаётся с фиксированным размером (tauri.conf.json); контент меняет
 // высоту (секция «Now», плашка ошибки, таймлайн шагов) — окно идёт за ним
-// точно, без пустого места внизу. getCurrentWindow/LogicalSize берутся из
-// глобального бандла @tauri-apps/api (withGlobalTauri: true — сборщика нет,
-// это тот же API, что @tauri-apps/api/window + @tauri-apps/api/dpi).
+// точно: setSize под offsetWidth/offsetHeight карточки .command-box (логические
+// px, без внешних отступов вокруг карточки — рамка и скругление по краю окна).
+// getCurrentWindow/LogicalSize берутся из глобального бандла @tauri-apps/api
+// (withGlobalTauri: true — сборщика нет, это тот же API, что
+// @tauri-apps/api/window + @tauri-apps/api/dpi).
 let fitScheduled = false;
 let lastFitHeight = 0;
 
@@ -57,14 +59,12 @@ function fitWindowToContent() {
     fitScheduled = false;
     try {
       const win = t.window.getCurrentWindow();
-      const scale = (await win.scaleFactor()) || 1;
-      const outer = await win.outerSize(); // PhysicalSize
-      const width = Math.round(outer.width / scale);
-      // Панель + поля вокруг неё (по 8px margin у .command-box).
-      const content = Math.ceil(box.getBoundingClientRect().height) + 16;
+      // Точно размер карточки: offsetWidth/offsetHeight уже в логических px
+      // (scaleFactor не нужен), внешних отступов у .command-box нет.
+      const width = box.offsetWidth;
       // Окно не должно уезжать за экран: потолок — доступная высота.
       const max = Math.max(200, (window.screen?.availHeight || 1080) - 16);
-      const height = Math.min(Math.max(content, 120), max);
+      const height = Math.min(Math.max(box.offsetHeight, 120), max);
       if (Math.abs(height - lastFitHeight) < 2) return; // без петель ресайза
       lastFitHeight = height;
       await win.setSize(new t.dpi.LogicalSize(width, height));
