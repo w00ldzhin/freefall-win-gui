@@ -159,6 +159,7 @@ pub fn run() {
             commands::stop_brain,
             commands::send_task,
             commands::confirm,
+            commands::remember_foreground_window,
             commands::set_mode,
             commands::set_drive_consent,
             commands::stop_task,

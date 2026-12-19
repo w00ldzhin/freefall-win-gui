@@ -316,7 +316,14 @@ function bindAgentEvents() {
 
   // Подтверждения (pill UI — sprint 2; уже показываем с countdown).
   t.event.listen("agent:confirm", (e) => {
-    if (e.payload) showConfirm(e.payload);
+    if (!e.payload) return;
+    // Запоминаем окно, которому принадлежит клавиатура (поиск «Пуск»,
+    // открытая форма), до любых изменений фокуса: клик по Now уводил его
+    // в Freefall, и Enter от brain прилетал в наше окно вместо
+    // пользовательского. Команда confirm возвращает фокус обратно перед
+    // отправкой confirm.reply { approved: true }.
+    tauri?.core?.invoke("remember_foreground_window").catch(() => {});
+    showConfirm(e.payload);
   });
 
   // PTT-состояние (hold/release): кнопка микрофона и индикатор «Listening»

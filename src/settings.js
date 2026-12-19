@@ -122,6 +122,7 @@ async function loadSettings() {
   $("set-talk-shortcut").value = config.shortcuts?.talk || "";
   $("set-timeout").value = config.timeouts?.brain_start_secs ?? 60;
   $("set-request-timeout").value = config.timeouts?.request_timeout_s ?? 300;
+  $("set-confirmations").checked = config.safety?.confirmations ?? true;
   const consent = $("consent-state");
   if (consent) {
     consent.textContent = config.drive_consent
@@ -215,6 +216,9 @@ async function saveSettings() {
       brain_start_secs: Number($("set-timeout").value) || 60,
       // 0 = без жёсткого таймаута (провайдеры выставляют timeout=None).
       request_timeout_s: Number($("set-request-timeout").value) || 0,
+    },
+    safety: {
+      confirmations: $("set-confirmations").checked,
     },
   };
   try {

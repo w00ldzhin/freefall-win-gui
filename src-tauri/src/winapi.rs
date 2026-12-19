@@ -41,7 +41,7 @@ pub fn primary_monitor_size() -> (i32, i32) {
 /// initialized — is not an error). Upstream `win::init`, COM half.
 #[cfg(target_os = "windows")]
 pub fn init_com() -> Result<(), String> {
-    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
     // SAFETY: thread COM initialization, before any COM object on this thread.
     unsafe {
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -72,7 +72,7 @@ pub struct ComGuard;
 #[cfg(target_os = "windows")]
 impl ComGuard {
     pub fn new() -> Result<Self, String> {
-        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
         // SAFETY: thread COM initialization on this thread.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr.is_err() {
@@ -105,6 +105,68 @@ pub fn set_window_excluded_from_capture(hwnd_raw: isize) -> bool {
     unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() }
 }
 
+// ── keyboard focus (the confirm pill hands it back) ─────────────────────────
+
+/// The window that currently owns the keyboard (GetForegroundWindow). 0:
+/// none — callers treat it as "nothing to remember". The handle is only
+/// meaningful while that window lives ([`is_window`]).
+#[cfg(target_os = "windows")]
+pub fn foreground_window() -> isize {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    // SAFETY: a read-only system query.
+    unsafe { GetForegroundWindow() }.0 as isize
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn foreground_window() -> isize {
+    0
+}
+
+/// True while the handle still belongs to a live window (IsWindow): a
+/// remembered foreground window may have closed since it was captured.
+#[cfg(target_os = "windows")]
+pub fn is_window(hwnd: isize) -> bool {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+    if hwnd == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd as *mut c_void);
+    // SAFETY: the null handle is filtered above; IsWindow only reads state.
+    // (windows 0.62 types IsWindow's argument as Option<HWND>.)
+    unsafe { IsWindow(Some(hwnd)).as_bool() }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_window(_hwnd: isize) -> bool {
+    false
+}
+
+/// Give the keyboard back to `hwnd` (SetForegroundWindow). Best effort:
+/// Windows may refuse the switch (the foreground lock); the caller proceeds
+/// regardless — a denied focus restore must never strand a confirmation.
+/// Returns whether Windows accepted it. A click in our own window made this
+/// process the foreground one, which is exactly when the switch is allowed.
+#[cfg(target_os = "windows")]
+pub fn set_foreground(hwnd: isize) -> bool {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+    if !is_window(hwnd) {
+        return false;
+    }
+    let hwnd = HWND(hwnd as *mut c_void);
+    // SAFETY: the handle passed the IsWindow check; SetForegroundWindow only
+    // moves the keyboard focus.
+    unsafe { SetForegroundWindow(hwnd).as_bool() }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_foreground(_hwnd: isize) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,5 +177,13 @@ mod tests {
         if cfg!(target_os = "windows") {
             assert!(width > 0 && height > 0, "expected a real monitor size");
         }
+    }
+
+    #[test]
+    fn a_null_handle_is_never_a_window() {
+        // The confirm-target guard: 0 (nothing remembered, or the capture
+        // failed) must never reach SetForegroundWindow.
+        assert!(!is_window(0));
+        assert!(!set_foreground(0));
     }
 }

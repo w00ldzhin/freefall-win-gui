@@ -84,6 +84,7 @@ pub struct Config {
     /// the real mouse and keyboard. Granted once through the Command Box
     /// consent dialog; drive mode stays refused until then.
     pub drive_consent: bool,
+    pub safety: SafetyConfig,
     pub timeouts: TimeoutsConfig,
 }
 
@@ -95,7 +96,34 @@ impl Default for Config {
             mode: "dry-run".to_string(),
             shortcuts: ShortcutsConfig::default(),
             drive_consent: false,
+            safety: SafetyConfig::default(),
             timeouts: TimeoutsConfig::default(),
+        }
+    }
+}
+
+/// The safety toggles (the Settings window's "Безопасность" pane): what the
+/// brain must ask before it acts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SafetyConfig {
+    /// Request the user's confirmation before send/close actions
+    /// (session.create's confirmations). The countdown pill can be turned
+    /// off for routine tasks; the Drive consent stays a separate flag
+    /// (Config::drive_consent). On by default: a fresh install asks.
+    #[serde(default = "default_confirmations")]
+    pub confirmations: bool,
+}
+
+/// Asking is the safe default; turning it off is a deliberate choice.
+fn default_confirmations() -> bool {
+    true
+}
+
+impl Default for SafetyConfig {
+    fn default() -> Self {
+        Self {
+            confirmations: true,
         }
     }
 }
@@ -595,5 +623,32 @@ mod tests {
         let back = Config::load(&path).unwrap();
         assert_eq!(back.timeouts.request_timeout_s, 0);
         let _ = std::fs::remove_file(&path);
+    }
+
+    // ── confirmations (the Settings window's checkbox) ─────────────────────
+
+    #[test]
+    fn confirmations_default_to_on_and_round_trip() {
+        // A fresh install asks before send/close: the safe default.
+        assert!(Config::default().safety.confirmations);
+        let path = temp_path("confirmations");
+        let _ = std::fs::remove_file(&path);
+        let mut config = Config::default();
+        config.safety.confirmations = false;
+        config.save(&path).unwrap();
+        let back = Config::load(&path).unwrap();
+        assert!(!back.safety.confirmations);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_config_without_the_safety_section_gets_confirmations_on() {
+        // An old config.toml (written before the toggle existed) still
+        // loads: confirmations on — whether the section is missing entirely
+        // or present without the key.
+        let config: Config = toml::from_str("[provider]\nname = \"custom\"\n").unwrap();
+        assert!(config.safety.confirmations);
+        let config: Config = toml::from_str("[safety]\n").unwrap();
+        assert!(config.safety.confirmations);
     }
 }

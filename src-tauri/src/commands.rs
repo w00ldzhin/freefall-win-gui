@@ -16,7 +16,7 @@ use crate::AppState;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{Emitter, State};
@@ -138,7 +138,9 @@ fn build_session_create(mode: &Mode, config: &Config, target_app: Option<&str>) 
         capabilities: vec![],
         drive_consent: Some(config.drive_consent),
         capture: Some(if bound { "app" } else { "screen" }.to_string()),
-        confirmations: Some(true),
+        // The Settings window's Confirmations toggle: routine tasks can skip
+        // the countdown pill.
+        confirmations: Some(config.safety.confirmations),
         platform: Some("windows".to_string()),
         app_notes: None,
         owner_nonce: None,
@@ -355,11 +357,62 @@ async fn ensure_session(
     Ok(handle)
 }
 
+// ── confirm pill focus (the Start Menu search stays open) ───────────────────
+
+/// How long Windows gets to actually move the keyboard after
+/// SetForegroundWindow before the confirm reply goes out: too soon and the
+/// brain's Enter still lands in Freefall's own window.
+const FOREGROUND_SETTLE: Duration = Duration::from_millis(45);
+
+/// The window that owned the keyboard when the latest confirm.request
+/// arrived (0: nothing remembered). A click on the Confirm Pill moves focus
+/// to Freefall; the brain's next keystroke would then land in its own window
+/// instead of the user's (the Start Menu search the task opened).
+/// [`remember_foreground_window`] captures it, [`confirm`] hands the keyboard
+/// back before the reply goes out.
+static CONFIRM_TARGET: AtomicIsize = AtomicIsize::new(0);
+
+/// Remember the window that owns the keyboard right now — called when the
+/// confirm request appears, before any focus change. Returns the captured
+/// handle (0: none), so the UI can log what it caught.
+#[tauri::command]
+pub fn remember_foreground_window() -> isize {
+    let hwnd = crate::winapi::foreground_window();
+    // A fresh request resets any stale target: 0 means "nothing to restore".
+    CONFIRM_TARGET.store(hwnd, Ordering::Relaxed);
+    log::debug!("confirm target: foreground window {hwnd}");
+    hwnd
+}
+
+/// Hand the keyboard back to the remembered window, then wait a beat for
+/// Windows to move it, so the brain's next keystroke lands there. A target
+/// that closed (or was never captured) skips the restore: the reply still
+/// goes out, focus stays wherever it is.
+async fn restore_confirm_target() {
+    let hwnd = CONFIRM_TARGET.swap(0, Ordering::Relaxed);
+    if hwnd == 0 || !crate::winapi::is_window(hwnd) {
+        return;
+    }
+    let restored = crate::winapi::set_foreground(hwnd);
+    log::info!("confirm target: focus restored to window {hwnd} ({restored})");
+    tokio::time::sleep(FOREGROUND_SETTLE).await;
+}
+
 /// The confirm-pill answer: `confirm.reply` into the live session. The
 /// brain also denies on its own timeout; this is the explicit client answer
-/// (protocol: a timeout is a denial).
+/// (protocol: a timeout is a denial). An approval first hands the keyboard
+/// back to the window that owned it when the request arrived — the brain's
+/// next keystroke must land in the user's window (the Start Menu search),
+/// not in Freefall's.
 #[tauri::command]
-pub fn confirm(state: State<'_, Arc<AppState>>, confirm_id: String, approved: bool) -> Result<(), String> {
+pub async fn confirm(
+    state: State<'_, Arc<AppState>>,
+    confirm_id: String,
+    approved: bool,
+) -> Result<(), String> {
+    if approved {
+        restore_confirm_target().await;
+    }
     let handle = {
         state
             .session
@@ -698,6 +751,7 @@ pub struct ConfigPatch {
     pub shortcuts: Option<ShortcutsPatch>,
     pub brain: Option<BrainPatch>,
     pub timeouts: Option<TimeoutsPatch>,
+    pub safety: Option<SafetyPatch>,
     pub mode: Option<String>,
     pub drive_consent: Option<bool>,
 }
@@ -729,6 +783,11 @@ pub struct BrainPatch {
 pub struct TimeoutsPatch {
     pub brain_start_secs: Option<u64>,
     pub request_timeout_s: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SafetyPatch {
+    pub confirmations: Option<bool>,
 }
 
 /// Merge the patch into the current config: fields the patch does not name
@@ -779,6 +838,11 @@ pub fn apply_patch(base: &Config, patch: &ConfigPatch) -> Config {
         }
         if let Some(request_timeout_s) = timeouts.request_timeout_s {
             config.timeouts.request_timeout_s = request_timeout_s;
+        }
+    }
+    if let Some(safety) = &patch.safety {
+        if let Some(confirmations) = safety.confirmations {
+            config.safety.confirmations = confirmations;
         }
     }
     if let Some(mode) = &patch.mode {
@@ -1943,5 +2007,38 @@ mod tests {
         let config = apply_patch(&base, &patch);
         assert!(!config.provider.disable_thinking);
         assert_eq!(config.timeouts.request_timeout_s, 0);
+    }
+
+    // ── confirmations in session.create (the Settings window's checkbox) ────
+
+    #[test]
+    fn session_create_carries_the_confirmations_setting() {
+        let mut config = Config::default();
+        let create = build_session_create(&Mode::DryRun, &config, None);
+        assert_eq!(create.confirmations, Some(true), "the default asks");
+        config.safety.confirmations = false;
+        let create = build_session_create(&Mode::DryRun, &config, None);
+        assert_eq!(
+            create.confirmations,
+            Some(false),
+            "the routine-task opt-out rides the session"
+        );
+    }
+
+    #[test]
+    fn patch_sets_safety_confirmations() {
+        let mut base = Config::default();
+        base.safety.confirmations = true; // explicit: the patch must flip it
+        let patch: ConfigPatch = serde_json::from_value(serde_json::json!({
+            "safety": { "confirmations": false },
+        }))
+        .unwrap();
+        let config = apply_patch(&base, &patch);
+        assert!(!config.safety.confirmations);
+        // A patch that does not name safety leaves it alone.
+        let patch: ConfigPatch =
+            serde_json::from_value(serde_json::json!({ "mode": "guide" })).unwrap();
+        let config = apply_patch(&base, &patch);
+        assert!(config.safety.confirmations);
     }
 }
